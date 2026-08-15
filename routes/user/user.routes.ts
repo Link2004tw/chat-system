@@ -1,10 +1,15 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { User } from "../../schema/user.schema.js";
 import friendRoutes from "./friends.route.js";
-import { FriendRequest } from "../../schema/friendRequest.schema.js";
-import { getAuth } from "@clerk/fastify";
-import { Chat } from "../../schema/chat.schema.js";
-import { ChatService } from "../../services/chat.service.js";
+import { clerkClient, getAuth } from "@clerk/fastify";
+import { getSharedRoomCount } from "../../db/chats.store.js";
+import { getFriendRequestBetween } from "../../db/requests.store.js";
+import {
+  getUserByClerkId,
+  registerEncPublicKey,
+  registerPushToken,
+  searchUsers,
+  updateUserProfile,
+} from "../../db/users.store.js";
 
 type AuthenticatedRequest = FastifyRequest & {
   userId: string; // we'll get it from clerk in preHandler
@@ -37,50 +42,45 @@ export default async function userRoutes(app: FastifyInstance) {
 
         const searchTerm = q.trim();
 
-        // Search by username OR firstName (case-insensitive, partial match)
-        const users = await User.find({
-          $or: [
-            { username: { $regex: searchTerm, $options: "i" } },
-            { firstName: { $regex: searchTerm, $options: "i" } },
-          ],
-        })
-          .select("userId username profileImageUrl") // only needed fields
-          .limit(Number(limit) || 5)
-          .lean(); // faster, plain objects
-        console.log(request.userId);
-        const me = await User.findOne({ userId: (request as any).userId });
-        console.log(me._id);
-        for (const user of users) {
-          const weAreFriends = me.friends.includes(user._id);
-          if (weAreFriends) {
-            (user as any).friendRequestStatus = "friends";
-            continue;
-          }
-          const iSendRequest = await FriendRequest.findOne({
-            from: me._id,
-            to: user._id,
-          });
-          if (iSendRequest) {
-            (user as any).friendRequestStatus = "pending";
-            (user as any).friendRequestId = iSendRequest._id;
-            continue;
-          }
-          const theySendRequest = await FriendRequest.findOne({
-            from: user._id,
-            to: me._id,
-          });
-          if (theySendRequest) {
-            (user as any).friendRequestStatus = "respond";
-            (user as any).friendRequestId = theySendRequest._id;
-            continue;
-          }
-          (user as any).friendRequestStatus = "none";
+        // Search by username prefix (case-insensitive; Firestore has no
+        // substring search — the documented downgrade vs Mongo's regex).
+        const found = await searchUsers(searchTerm, Number(limit) || 5);
+        const me = await getUserByClerkId((request as any).userId);
+        if (!me) {
+          return reply.code(404).send({ error: "User not found" });
         }
-        //console.log(users);
+
+        const users: any[] = [];
+        for (const user of found) {
+          if (user.userId === me.userId) continue; // never return self
+          const result: any = { ...user };
+          const weAreFriends = me.friends.includes(user.userId);
+          if (weAreFriends) {
+            result.friendRequestStatus = "friends";
+          } else {
+            const between = await getFriendRequestBetween(
+              me.userId,
+              user.userId,
+            );
+            if (between && between.status === "pending") {
+              if (between.from.userId === me.userId) {
+                result.friendRequestStatus = "pending";
+                result.friendRequestId = between._id;
+              } else {
+                result.friendRequestStatus = "respond";
+                result.friendRequestId = between._id;
+              }
+            } else {
+              result.friendRequestStatus = "none";
+            }
+          }
+          users.push(result);
+        }
+
         // Format for frontend (safe, no sensitive data)
         const results = users.map((u: any) => ({
           clerkId: u.userId,
-          name: u.firstName || u.username || "User",
+          name: u.username || "User",
           username: u.username,
           imageUrl: u.profileImageUrl || null,
           friendRequestStatus: u.friendRequestStatus,
@@ -95,6 +95,175 @@ export default async function userRoutes(app: FastifyInstance) {
     },
   );
 
+  // POST /user/push-token — register (or update) the caller's FCM token.
+  // The mobile app sends this after obtaining a token from firebase_messaging.
+  app.post(
+    "/push-token",
+    { preHandler: requireAuthAndAttachUser },
+    async (request, reply) => {
+      try {
+        const { token } = (request.body ?? {}) as { token?: string };
+        if (typeof token !== "string" || !token.trim()) {
+          return reply.code(400).send({ error: "token is required" });
+        }
+        const userId = (request as AuthenticatedRequest).userId;
+        const me = await getUserByClerkId(userId);
+        if (!me) {
+          return reply.code(404).send({ error: "User not found" });
+        }
+        await registerPushToken(userId, token);
+        return { success: true };
+      } catch (err) {
+        request.log.error(err);
+        return reply.code(500).send({ error: "Failed to register push token" });
+      }
+    },
+  );
+
+  // POST /user/public-key — register the caller's device RSA public key for
+  // the encrypted per-chat dictionary. The private half never leaves the
+  // device. Passing `version` lets the server reject out-of-order writes and
+  // lets peers detect stale key wraps.
+  app.post(
+    "/public-key",
+    { preHandler: requireAuthAndAttachUser },
+    async (request, reply) => {
+      try {
+        const { encPublicKey } = (request.body ?? {}) as {
+          encPublicKey?: string;
+        };
+        if (typeof encPublicKey !== "string" || !encPublicKey.trim()) {
+          return reply.code(400).send({ error: "encPublicKey is required" });
+        }
+        if (encPublicKey.length > 4096) {
+          return reply.code(400).send({ error: "encPublicKey too large" });
+        }
+        const userId = (request as AuthenticatedRequest).userId;
+        const me = await getUserByClerkId(userId);
+        if (!me) {
+          return reply.code(404).send({ error: "User not found" });
+        }
+        const version = await registerEncPublicKey(userId, encPublicKey);
+        return {
+          success: true,
+          version,
+        };
+      } catch (err) {
+        request.log.error(err);
+        return reply
+          .code(500)
+          .send({ error: "Failed to register public key" });
+      }
+    },
+  );
+
+  // GET /user/public-key — read the caller's registered device public key
+  // (used by peers to wrap the shared chat key for you).
+  app.get(
+    "/public-key",
+    { preHandler: requireAuthAndAttachUser },
+    async (request, reply) => {
+      try {
+        const userId = (request as AuthenticatedRequest).userId;
+        const me = await getUserByClerkId(userId);
+        if (!me) {
+          return reply.code(404).send({ error: "User not found" });
+        }
+        return {
+          encPublicKey: me.encPublicKey || "",
+          version: me.encPublicKeyVersion || 0,
+        };
+      } catch (err) {
+        request.log.error(err);
+        return reply.code(500).send({ error: "Failed to read public key" });
+      }
+    },
+  );
+
+  // PATCH /user/profile — update the caller's own profile.
+  // A username change claims the new name in Firestore (uniqueness enforced
+  // there) and is mirrored to Clerk so future JWTs carry it. Display name
+  // (firstName) lives in Clerk only (Firestore has no such field).
+  app.patch(
+    "/profile",
+    { preHandler: requireAuthAndAttachUser },
+    async (request, reply) => {
+      try {
+        const userId = (request as AuthenticatedRequest).userId;
+        const body = (request.body ?? {}) as {
+          username?: string;
+          firstName?: string;
+          profileImageUrl?: string;
+        };
+        const updates: {
+          username?: string;
+          firstName?: string;
+          profileImageUrl?: string;
+        } = {};
+
+        if (body.username !== undefined) {
+          const username = body.username.trim();
+          // Match Clerk's own rule (lowercase letters/numbers/underscores)
+          // so the Firestore claim and the Clerk user never diverge.
+          if (!/^[a-z0-9_]{3,30}$/.test(username)) {
+            return reply.code(400).send({
+              error:
+                "Username must be 3-30 characters using lowercase letters, numbers and underscores",
+            });
+          }
+          updates.username = username;
+        }
+        if (body.firstName !== undefined) {
+          updates.firstName = body.firstName.trim();
+        }
+        if (body.profileImageUrl !== undefined) {
+          updates.profileImageUrl = body.profileImageUrl.trim();
+        }
+
+        const storeUpdates: { username?: string; profileImageUrl?: string } = {};
+        if (updates.username) storeUpdates.username = updates.username;
+        if (updates.profileImageUrl !== undefined) {
+          storeUpdates.profileImageUrl = updates.profileImageUrl;
+        }
+
+        if (storeUpdates.username || storeUpdates.profileImageUrl !== undefined) {
+          try {
+            await updateUserProfile(userId, storeUpdates);
+          } catch (err) {
+            if (err instanceof Error && err.name === "UsernameTaken") {
+              return reply.code(409).send({ error: err.message });
+            }
+            throw err;
+          }
+        }
+
+        if (updates.username || updates.firstName !== undefined) {
+          try {
+            await clerkClient.users.updateUser(userId, updates);
+          } catch (err) {
+            // Clerk sync is best-effort; the Firestore claim is authoritative
+            // for the chat app.
+            request.log.error(err);
+          }
+        }
+
+        const me = await getUserByClerkId(userId);
+        if (!me) {
+          return reply.code(404).send({ error: "User not found" });
+        }
+        return {
+          clerkId: me.userId,
+          username: me.username,
+          firstName: updates.firstName,
+          imageUrl: me.profileImageUrl || null,
+        };
+      } catch (err) {
+        request.log.error(err);
+        return reply.code(500).send({ error: "Failed to update profile" });
+      }
+    },
+  );
+
   app.get(
     "/:clerkId",
     { preHandler: requireAuthAndAttachUser },
@@ -103,24 +272,20 @@ export default async function userRoutes(app: FastifyInstance) {
         const userId = (req as AuthenticatedRequest).userId;
         const targetClerkId = (req.params as { clerkId: string }).clerkId;
 
-        const me = await User.findOne({ userId: userId })
-          .select("_id friends")
-          .lean();
+        const me = await getUserByClerkId(userId);
         if (!me) {
           console.log("User not found for clerkId:", userId);
           return reply.code(404).send({ error: "User not found" });
         }
 
-        const targetUser = await User.findOne({ userId: targetClerkId })
-          .select("userId username firstName profileImageUrl")
-          .lean();
+        const targetUser = await getUserByClerkId(targetClerkId);
         if (!targetUser) {
           console.log("User not found for clerkId:", targetClerkId);
           return reply.code(404).send({ error: "User not found" });
         }
 
         // Check friendship status
-        const isFriend = me.friends.some((f) => f.equals(targetUser._id));
+        const isFriend = me.friends.includes(targetClerkId);
 
         // Check if there's a pending friend request
         let friendRequestStatus = "none";
@@ -128,36 +293,28 @@ export default async function userRoutes(app: FastifyInstance) {
         let dmId = null;
         if (isFriend) {
           friendRequestStatus = "friends";
-          const chatService = new ChatService();
-          const dm = await chatService.getOrCreateDM(
-            me._id.toString(),
-            targetUser._id.toString(),
-          );
+          const chatService = app.chatService;
+          const dm = await chatService.getOrCreateDM(me.userId, targetClerkId);
           dmId = dm._id;
         } else {
-          const iSendRequest = await FriendRequest.findOne({
-            from: me._id,
-            to: targetUser._id,
-          });
-          if (iSendRequest) {
-            friendRequestStatus = "pending";
-            friendRequestId = iSendRequest._id;
-          } else {
-            const theySendRequest = await FriendRequest.findOne({
-              from: targetUser._id,
-              to: me._id,
-            });
-            if (theySendRequest) {
+          const between = await getFriendRequestBetween(
+            me.userId,
+            targetClerkId,
+          );
+          if (between && between.status === "pending") {
+            if (between.from.userId === me.userId) {
+              friendRequestStatus = "pending";
+              friendRequestId = between._id;
+            } else {
               friendRequestStatus = "respond";
-              friendRequestId = theySendRequest._id;
+              friendRequestId = between._id;
             }
           }
         }
-        let sharedRoomsCount = 0;
-        const sharedRooms = await Chat.find({
-          participants: { $all: [me._id, targetUser._id] },
-        });
-        sharedRoomsCount = sharedRooms.length;
+        const sharedRoomsCount = await getSharedRoomCount(
+          me.userId,
+          targetClerkId,
+        );
 
         //console.log("DM ID:", dmId);
         return {
@@ -167,7 +324,7 @@ export default async function userRoutes(app: FastifyInstance) {
           friendRequestStatus,
           friendRequestId,
           sharedRoomsCount,
-          dmId: dmId ? dmId._id : null,
+          dmId: dmId ? dmId.toString() : null,
         };
       } catch (err) {
         req.log.error(err);

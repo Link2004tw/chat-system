@@ -8,6 +8,9 @@ export interface IUser extends Document {
   username: string;
   profileImageUrl: string;
   friends: Types.ObjectId[];
+  deviceToken: string; // FCM registration token (last device) — optional
+  encPublicKey: string; // device RSA public key for the dictionary feature
+  encPublicKeyVersion: number; // bumps on device re-registration
   createdAt: Date;
   updatedAt: Date;
 }
@@ -41,6 +44,15 @@ const userSchema = new mongoose.Schema(
       default: "", // We'll fill this on creation
     },
     friends: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    // FCM token registered by the mobile app (single-device for the MVP;
+    // swap for an array if multi-device support is wanted later).
+    deviceToken: { type: String, default: "" },
+    // Device RSA public key for the encrypted per-chat dictionary. The
+    // private half lives only in device secure storage; the server never
+    // sees it. `encPublicKeyVersion` bumps on device re-registration so
+    // peers can detect a stale wrap.
+    encPublicKey: { type: String, default: "" },
+    encPublicKeyVersion: { type: Number, default: 0 },
     updatedAt: { type: Date, default: Date.now },
   },
   {

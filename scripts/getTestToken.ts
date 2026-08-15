@@ -27,7 +27,7 @@ async function getTestToken() {
 
         if (sessions.data.length > 0) {
             // Use existing session
-            const sessionId = sessions.data[0].id;
+            const sessionId = sessions.data[0]!.id;
             token = await client.sessions.getToken(sessionId, 'test_auth');
         } else {
             // No active session - need to create one

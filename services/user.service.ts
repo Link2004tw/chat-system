@@ -1,95 +1,65 @@
-// src/services/user.service.ts
-import type { FastifyInstance } from 'fastify';
-import { User } from '../schema/user.schema.js';
-import { clerkClient } from '@clerk/fastify';
+// Firestore-backed user service — cutover (phase 7). Thin delegate over
+// `db/users.store.ts`; the public functions keep their old signatures so
+// routes and WS plugins are unchanged.
+
+import type { FastifyInstance } from "fastify";
+import { clerkClient } from "@clerk/fastify";
+import {
+  getOrCreateUserByClerkId,
+  getUserByClerkId,
+  updateUserProfile as storeUpdateUserProfile,
+} from "../db/users.store.js";
+
+/** Shape of the Clerk auth payload passed in (request.auth or a user doc). */
+interface ClerkAuthLike {
+  userId?: string;
+  userid?: string;
+  sessionClaims?: {
+    userid?: string;
+    email?: string;
+    username?: string;
+    image?: string;
+  };
+}
 
 export async function getOrCreateUser(fastify: FastifyInstance, clerkUser: any) {
-    //console.log("clerkUser:", clerkUser.sessionClaims);
+  const auth = (clerkUser ?? {}) as ClerkAuthLike;
+  const userId =
+    auth.userId ?? auth.userid ?? auth.sessionClaims?.userid ?? "";
+  if (!userId) throw new Error("Missing Clerk user id");
 
-    const { userid: userId, email, username, image } = clerkUser.sessionClaims;
-    let user = await User.findOne({ userId });
-
-    if (!user) {
-        console.log("User not found");
-        // Generate a unique username if Clerk doesn't provide one or it's taken
-        let baseUsername = username || email.split('@')[0];
-        let finalUsername = baseUsername;
-        let counter = 1;
-        console.log("baseUsername:", baseUsername);
-        console.log("finalUsername:", finalUsername);
-        console.log("counter:", counter);
-
-        while (await User.findOne({ username: finalUsername })) {
-            finalUsername = `${baseUsername}${counter}`;
-            counter++;
-        }
-
-        user = new User({
-            userId,
-            email: email,
-            username: finalUsername,
-            profileImageUrl: image || '', // Use Clerk's default avatar
-        });
-
-        await user.save();
-        fastify.log.info(`Created new local user: @${user.username}`);
-    }
-
-    return user;
+  const claims = auth.sessionClaims;
+  const input: { email?: string; username?: string; profileImageUrl?: string } =
+    { profileImageUrl: claims?.image || "" };
+  if (claims?.email) input.email = claims.email;
+  if (claims?.username) input.username = claims.username;
+  const user = await getOrCreateUserByClerkId(userId, input);
+  fastify.log.info(`Created or loaded local user: @${user.username}`);
+  return user;
 }
 
 // Optional: Update username or avatar later
-export async function updateUserProfile(clerkId: string, updates: { username?: string; profileImageUrl?: string }) {
-    const user = await User.findOne({ clerkId });
-    if (!user) throw new Error('User not found');
-
-    if (updates.username && updates.username !== user.username) {
-        const existing = await User.findOne({ username: updates.username });
-        if (existing) throw new Error('Username already taken');
-        user.username = updates.username;
-    }
-
-    if (updates.profileImageUrl) {
-        user.profileImageUrl = updates.profileImageUrl;
-    }
-
-    await user.save();
-    return user;
+export async function updateUserProfile(
+  clerkId: string,
+  updates: { username?: string; profileImageUrl?: string },
+) {
+  return storeUpdateUserProfile(clerkId, updates);
 }
 
-
 export async function getOrCreateUserById(clerkUserId: string) {
-    let user = await User.findOne({ userId: clerkUserId });
+  const existing = await getUserByClerkId(clerkUserId);
+  if (existing) return existing;
 
-    if (!user) {
-        // Fetch latest data from Clerk
-        const clerkUser = await clerkClient.users.getUser(clerkUserId);
+  // Fetch latest data from Clerk on first sight.
+  const clerkUser = await clerkClient.users.getUser(clerkUserId);
+  const primaryEmail = clerkUser.emailAddresses.find(
+    (e: any) => e.id === clerkUser.primaryEmailAddressId,
+  )?.emailAddress;
 
-        const primaryEmail = clerkUser.emailAddresses.find(
-            (e: any) => e.id === clerkUser.primaryEmailAddressId
-        )?.emailAddress;
-
-        // Generate a unique username if needed (Clerk may not have one)
-        let baseUsername = clerkUser.username || clerkUser.firstName || 'user';
-        let username = baseUsername.toLowerCase().replace(/\s+/g, '_');
-        let uniqueUsername = username;
-        let counter = 1;
-
-        // Ensure uniqueness
-        while (await User.findOne({ username: uniqueUsername })) {
-            uniqueUsername = `${username}${counter}`;
-            counter++;
-        }
-
-        user = new User({
-            userId: clerkUserId,
-            email: primaryEmail,
-            username: uniqueUsername,
-            profileImageUrl: clerkUser.imageUrl || '', // Use Clerk's default avatar
-        });
-
-        await user.save();
-    }
-
-    return user;
+  const input: { email?: string; username?: string; profileImageUrl?: string } =
+    { profileImageUrl: clerkUser.imageUrl || "" };
+  if (primaryEmail) input.email = primaryEmail;
+  const name = clerkUser.username || clerkUser.firstName;
+  if (name) input.username = name;
+  return getOrCreateUserByClerkId(clerkUserId, input);
 }

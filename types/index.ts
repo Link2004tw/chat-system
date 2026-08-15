@@ -36,6 +36,10 @@ export type ChatListBroadcast =
   | ChatUpdated
   | ChatDeleted
   | KickedFromChat
+  | InvitedFromChat
+  | LeftChat
+  | JoinRequest
+  | JoinRequestUpdated
   | SystemMessagePayload
   | RoomUpdate;
 
@@ -46,6 +50,7 @@ interface NewMessageNotification {
     content: string;
     caption?: string;
     contentType: "text" | "image" | "file" | "video" | "system";
+    mediaUrl?: string | null;
     author: {
       _id: string;
       username: string;
@@ -79,7 +84,44 @@ interface KickedFromChat {
     contentType: "system";
     author?: { _id: string; username: string };
     createdAt: number;
+  } | undefined;
+}
+
+interface InvitedFromChat {
+  type: "invited";
+  chatId: string;
+  systemMessage?: {
+    content: string;
+    contentType: "system";
+    author?: { _id: string; username: string };
+    createdAt: number;
+  } | undefined;
+}
+
+interface LeftChat {
+  type: "leave-chat";
+  chatId: string;
+  systemMessage?: {
+    content: string;
+    contentType: "system";
+    author?: { _id: string; username: string };
+    createdAt: number;
+  } | undefined;
+}
+
+interface JoinRequest {
+  type: "join-request";
+  chatId: string;
+  user: {
+    userId: string;
+    username: string;
   };
+}
+
+interface JoinRequestUpdated {
+  type: "join-request-updated";
+  chatId: string;
+  status: "accepted" | "rejected";
 }
 
 interface RoomUpdate {
@@ -90,6 +132,7 @@ interface RoomUpdate {
     access?: "direct" | "private" | "public" | "protected";
     canSendMessages?: "everyone" | "admins";
     inviteCode?: string;
+    roleChanged?: { userId: string; role: "admin" | "member" };
   };
 }
 interface SystemMessagePayload {
@@ -102,6 +145,7 @@ interface SystemMessagePayload {
 import { ChatService } from "../services/chat.service.js";
 import { MessageService } from "../services/message.service.js";
 import type { BroadcastMessage } from "../plugins/websocket.js";
+import type { WebSocket } from "ws";
 
 declare module "fastify" {
   interface FastifyInstance {
@@ -116,5 +160,6 @@ declare module "fastify" {
 
   interface FastifyRequest {
     userId?: string;
+    clerkUserId?: string;
   }
 }

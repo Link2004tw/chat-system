@@ -14,6 +14,30 @@ export interface IChat extends Document {
   lastMessage?: Types.ObjectId | null;
   lastMessageAt?: Date | null;
   canSendMessages: "everyone" | "admins";
+  dictionary?: IDictionary;
+  dictionaryWraps?: IDictionaryWrap[];
+}
+
+export interface IDictionary {
+  // AES-256-GCM ciphertext of the canonical entries JSON: [{code, meaning}].
+  // Version bumps on every save so clients can detect stale caches.
+  ciphertext: string;
+  iv: string;
+  authTag: string;
+  version: number;
+}
+
+export interface IDictionaryWrap {
+  // The per-chat AES key, wrapped to this member's device public key via
+  // X25519 (ephemeral) + AES-GCM. The server stores it opaque — only the
+  // member can unwrap using their device private key and the ephemeral
+  // public key `wrapPub` we recorded here.
+  user: Types.ObjectId;
+  deviceKeyVersion: number;
+  encKey: string;
+  iv: string;
+  authTag: string;
+  wrapPub: string;
 }
 
 const chatSchema = new mongoose.Schema<IChat>({
@@ -54,6 +78,37 @@ const chatSchema = new mongoose.Schema<IChat>({
     type: String,
     enum: ["everyone", "admins"],
     default: "everyone",
+  },
+  // Encrypted per-chat dictionary (private code-word layer). Opaque to the
+  // server: ciphertext is AES-256-GCM under a per-chat key that is itself
+  // RSA-OAEP wrapped per-member in `dictionaryWraps`.
+  dictionary: {
+    type: new mongoose.Schema<IDictionary>(
+      {
+        ciphertext: { type: String, default: "" },
+        iv: { type: String, default: "" },
+        authTag: { type: String, default: "" },
+        version: { type: Number, default: 0 },
+      },
+      { _id: false },
+    ),
+    default: undefined,
+  },
+  dictionaryWraps: {
+    type: [
+      new mongoose.Schema<IDictionaryWrap>(
+        {
+          user: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+          deviceKeyVersion: { type: Number, default: 0 },
+          encKey: { type: String, default: "" },
+          iv: { type: String, default: "" },
+          authTag: { type: String, default: "" },
+          wrapPub: { type: String, default: "" },
+        },
+        { _id: false },
+      ),
+    ],
+    default: undefined,
   },
 });
 

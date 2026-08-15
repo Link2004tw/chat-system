@@ -1,0 +1,10 @@
+# secrets / local config
+.env
+*.service-account.json
+
+# build output
+dist/
+
+# logs
+*.log
+firestore-debug.log

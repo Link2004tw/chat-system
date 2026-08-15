@@ -6,10 +6,12 @@ import fastifySwagger from "@fastify/swagger";
 import fastifySwaggerUi from "@fastify/swagger-ui";
 import fastifySensible from "@fastify/sensible";
 import clerkAuthPlugin from "./plugins/clerk.js"; // ← our new plugin
+import clerkRelayPlugin from "./plugins/clerk-relay.js";
 import routes from "./routes/index.js";
-import mongoose from "mongoose";
 import { ChatService } from "./services/chat.service.js";
 import { MessageService } from "./services/message.service.js";
+import { WebSocket } from "ws";
+import { firestore, isFirestoreEmulator } from "./db/firestore.js";
 import websocketChatPlugin from "./plugins/websocket.js";
 const app = fastify({ logger: true }); //true
 await app.register(clerkAuthPlugin);
@@ -57,12 +59,20 @@ await app.register(websocketChatListPlugin);
 await app.register(websocketChatPlugin);
 await app.register(import("@fastify/cors"), {
   origin: [
-    "http://localhost:3000",
+    // Flutter web's dev server uses a random localhost port.
+    /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/,
     "https://your-vercel-domain.vercel.app",
     "192.168.1.14:3000",
   ],
   credentials: true,
+  // @fastify/cors v11 defaults to GET,HEAD,POST — the app also uses
+  // PUT/PATCH/DELETE (dictionary save, profile update, friend remove).
+  methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"],
+  // Let the web app read the relayed client token (Clerk FAPI returns it in
+  // an `authorization` response header, which the SDK's TokenCache consumes).
+  exposedHeaders: ["authorization"],
 });
+await app.register(clerkRelayPlugin);
 app.register(fastifySwaggerUi, {
   routePrefix: "/docs",
 });
@@ -73,11 +83,31 @@ app.register(import("@fastify/rate-limit"), {
   keyGenerator: (req: any) => req.auth?.userId || req.ip,
 });
 
-const conn = await mongoose.connect(process.env.MONGODB_URI!);
-
-console.log("Connected to DB:", conn.connection.name);
+// Data layer: Firestore is the sole datastore now (MongoDB cut over in
+// phase 7 — see FIREBASE_MIGRATION.md). Boot requires a usable config:
+// `FIRESTORE_EMULATOR_HOST` for local dev, or a Firebase service account
+// for production.
+try {
+  firestore();
+  console.log(
+    "Firestore:",
+    isFirestoreEmulator() ? "emulator (FIRESTORE_EMULATOR_HOST)" : "live project",
+  );
+} catch (err) {
+  console.error(
+    "Firestore not configured:",
+    err instanceof Error ? err.message : err,
+    "\nSet FIRESTORE_EMULATOR_HOST (local dev) or FIREBASE_SERVICE_ACCOUNT (prod).",
+  );
+  process.exit(1);
+}
 app.decorate("chatService", new ChatService());
 app.decorate("messageService", new MessageService());
+await app.register(import("@fastify/multipart"), {
+  limits: {
+    fileSize: 10 * 1024 * 1024,
+  },
+});
 app.register(routes, { prefix: "/api" });
 
 app.get("/test-auth", async (request, reply) => {
@@ -96,6 +126,24 @@ app.get("/test-auth", async (request, reply) => {
 });
 app.get("/", async () => ({ hello: "Fastify with TS!" }));
 
+// Log every error response so failures are visible in the server output,
+// no matter how the error was produced (uncaught exceptions, route-caught
+// RequestError mappings, auth failures, upstream relay errors, 404s…).
+app.addHook("onSend", async (request, reply, payload) => {
+  const status = reply.statusCode;
+  if (status >= 400) {
+    const log: Record<string, unknown> = {
+      statusCode: status,
+      method: request.method,
+      url: request.url,
+    };
+    const userId = (request as { auth?: { userId?: string } }).auth?.userId;
+    if (userId) log.userId = userId;
+    if (payload !== undefined) log.response = payload;
+    request.log.error(log, "error response");
+  }
+});
+
 app.setErrorHandler((error: FastifyError, request, reply) => {
   // Check if it's a Fastify error with a status code
   const statusCode = error.statusCode || 500;
@@ -111,6 +159,8 @@ app.setErrorHandler((error: FastifyError, request, reply) => {
   }
 });
 
+const PORT = process.env.PORT ? Number(process.env.PORT) : 3001;
+
 app
-  .listen({ port: 3001, host: "0.0.0.0" })
-  .then(() => console.log("Server on http://localhost:3001"));
+  .listen({ port: PORT, host: "0.0.0.0" })
+  .then(() => console.log(`Server on http://localhost:${PORT}`));

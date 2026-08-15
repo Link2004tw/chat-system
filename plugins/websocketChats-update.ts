@@ -1,6 +1,5 @@
 // src/plugins/websocketChatList.ts
 import type { FastifyPluginAsync } from "fastify";
-import websocket from "@fastify/websocket";
 import { WebSocket } from "ws";
 import { getOrCreateUserById } from "../services/user.service.js";
 import { verifyToken } from "@clerk/fastify";
@@ -59,24 +58,24 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
     {
       websocket: true,
       preValidation: [
-        async (request, reply) => {
+        async (request) => {
           try {
             const token = request.query.token;
             if (!token) {
               throw new Error("Missing token");
             }
 
-            const response = await verifyToken(token, {
+            const response = (await verifyToken(token, {
               secretKey: process.env.CLERK_SECRET_KEY!,
-            });
+            })) as { sub?: string; userId?: string };
 
-            // @ts-ignore
-            request.clerkUserId = response.sub || response.userId;
+            const clerkUserId = response.sub || response.userId;
 
-            // @ts-ignore
-            if (!request.clerkUserId) {
+            if (!clerkUserId) {
               throw new Error("Invalid token: no userId found");
             }
+
+            request.clerkUserId = clerkUserId;
           } catch (err) {
             console.error("WS auth error:", err);
             throw fastify.httpErrors.unauthorized("Unauthorized");
@@ -87,7 +86,6 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
     async (socket: WebSocket, req) => {
       console.log("New chat list WS connection");
 
-      // @ts-ignore
       const clerkUserId = req.clerkUserId;
 
       if (!clerkUserId) {
@@ -126,7 +124,7 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
         // You'll need to implement getUnreadCount in your ChatService
         const unreadCount = await chatService.getUnreadCountForUser(
           chat._id.toString(),
-          user._id,
+          user.userId,
         );
 
         socket.send(
@@ -149,7 +147,7 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
           if (data.type === "mark-read") {
             // Mark chat as read for this user
             // await chatService.markChatAsRead(data.chatId, user._id);
-            await chatService.makeAsRead(data.chatId, user._id);
+            await chatService.makeAsRead(data.chatId, user.userId);
             socket.send(
               JSON.stringify({
                 type: "unread-update",

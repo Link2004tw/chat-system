@@ -1,6 +1,5 @@
 // src/hooks/requireChatParticipant.ts
 import type { FastifyReply, FastifyRequest } from "fastify"; //from "fastify";
-import { getAuth } from "@clerk/fastify";
 import { Chat } from "../schema/chat.schema.js"; //from "../models/Chat.js"; // adjust path to your Chat model
 import { getOrCreateUserById } from "../services/user.service.js"; // your helper
 
@@ -20,10 +19,13 @@ export const requireChatParticipant = async (
   // Get chatId from params (HTTP) or query (WebSocket)
   let chatId: string | undefined;
 
-  if ("params" in request && request.params?.chatId) {
-    chatId = request.params.chatId as string;
-  } else if ("query" in request && request.query?.chatId) {
-    chatId = request.query.chatId as string;
+  const params = request.params as Record<string, unknown>;
+  const query = request.query as Record<string, unknown>;
+
+  if (params?.chatId) {
+    chatId = params.chatId as string;
+  } else if (query?.chatId) {
+    chatId = query.chatId as string;
   }
 
   if (!chatId) {
@@ -43,7 +45,7 @@ export const requireChatParticipant = async (
     return;
   }
 
-  if (!chat.participants.some((p) => p.equals(currentUser._id))) {
+  if (!chat.participants.some((p) => p.user.equals(currentUser._id))) {
     reply.code(403).send({ error: "You are not a participant in this chat" });
     return;
   }

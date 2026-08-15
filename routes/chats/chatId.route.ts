@@ -1,16 +1,17 @@
 import type { FastifyInstance } from "fastify";
-import { Types } from "mongoose";
 import { getOrCreateUserById } from "../../services/user.service.js";
-import { Chat } from "../../schema/chat.schema.js";
-import { Message } from "../../schema/message.schema.js";
-import { User } from "../../schema/user.schema.js";
-import messagesRoutes from "../messages/messages.route.js";
-import { JoinRequest } from "../../schema/chatRequest.schema.js";
 import { MessageService } from "../../services/message.service.js";
+import { DictionaryService } from "../../services/dictionary.service.js";
+import { getUserByClerkId, getUserByUsername } from "../../db/users.store.js";
+import messagesRoutes from "../messages/messages.route.js";
+import {
+  createJoinRequest,
+  getJoinRequests,
+  getJoinRequestUser,
+  respondToJoinRequest,
+} from "../../db/requests.store.js";
 
-interface SendMessageBody {
-  content: string;
-}
+const dictionaryService = new DictionaryService();
 
 interface UpdateNameBody {
   name: string;
@@ -37,11 +38,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     const currentUser = await getOrCreateUserById(clerkUserId);
     const { chatId } = request.params;
 
-    if (!Types.ObjectId.isValid(chatId)) {
-      throw app.httpErrors.badRequest("Invalid chat ID format");
-    }
-
-    const chat = await Chat.findById(chatId);
+    const chat = await request.server.chatService.getChatById(chatId);
     if (!chat) {
       throw app.httpErrors.notFound("Chat not found");
     }
@@ -64,10 +61,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     updates: Record<string, unknown>,
     currentUser: any,
   ) => {
-    const chat = await Chat.findById(chatId).populate({
-      path: "participants.user",
-      select: "imageUrl username userId",
-    });
+    const chat = await request_server_getChat(app, chatId);
 
     for (const participant of chat!.participants) {
       app.broadcastToUser(participant.user.userId.toString(), {
@@ -89,30 +83,30 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     app.broadcastToChat(chatId, {
       type: "room-update",
       text: `${currentUser.username} updated the room`,
-      name: updates.name,
+      ...(updates.name !== undefined ? { name: String(updates.name) } : {}),
       createdAt: Date.now(),
     });
   };
 
+  // Small helper: fetch a chat view for broadcasting (keeps broadcastRoomUpdate's
+  // signature readable).
+  async function request_server_getChat(
+    app: FastifyInstance,
+    chatId: string,
+  ) {
+    return app.chatService.getChatById(chatId);
+  }
+
   app.put<{ Params: { chatId: string }; Body: UpdateNameBody }>(
     "/name",
     async (request, reply) => {
-      const { chat, currentUser, chatId } = await validateChatAndAdmin(request);
+      const { currentUser, chatId } = await validateChatAndAdmin(request);
       const { name } = request.body;
 
-      chat.name = name;
-      chat.updatedAt = new Date();
-      await chat.save();
-
-      const updatedChat = await Chat.findById(chatId)
-        .populate({
-          path: "participants.user",
-          select: "imageUrl username userId",
-        })
-        .populate({
-          path: "createdBy",
-          select: "imageUrl username userId",
-        });
+      const updatedChat = await request.server.chatService.setChatName(
+        chatId,
+        name,
+      );
 
       await broadcastRoomUpdate(app, chatId, { name }, currentUser);
 
@@ -123,23 +117,18 @@ export default async function chatIdRoutes(app: FastifyInstance) {
   app.put<{ Params: { chatId: string }; Body: UpdateAccessBody }>(
     "/access",
     async (request, reply) => {
-      const { chat, currentUser, chatId } = await validateChatAndAdmin(request);
+      const { currentUser, chatId } = await validateChatAndAdmin(request);
       const { access, inviteCode } = request.body;
 
-      chat.access = access;
-      if (inviteCode !== undefined) chat.inviteCode = inviteCode || "";
-      chat.updatedAt = new Date();
-      await chat.save();
+      if (access === "direct") {
+        throw app.httpErrors.badRequest("Cannot set direct access");
+      }
 
-      const updatedChat = await Chat.findById(chatId)
-        .populate({
-          path: "participants.user",
-          select: "imageUrl username userId",
-        })
-        .populate({
-          path: "createdBy",
-          select: "imageUrl username userId",
-        });
+      const updatedChat = await request.server.chatService.setChatAccess(
+        chatId,
+        access,
+        inviteCode,
+      );
 
       await broadcastRoomUpdate(
         app,
@@ -155,24 +144,20 @@ export default async function chatIdRoutes(app: FastifyInstance) {
   app.put<{ Params: { chatId: string }; Body: UpdateCanSendMessageBody }>(
     "/canSendMessage",
     async (request, reply) => {
-      const { chat, currentUser, chatId } = await validateChatAndAdmin(request);
+      const { currentUser, chatId } = await validateChatAndAdmin(request);
       const { canSendMessages } = request.body;
 
-      chat.canSendMessages = canSendMessages;
-      chat.updatedAt = new Date();
-      await chat.save();
+      const updatedChat = await request.server.chatService.setChatSendPolicy(
+        chatId,
+        canSendMessages,
+      );
 
-      const updatedChat = await Chat.findById(chatId)
-        .populate({
-          path: "participants.user",
-          select: "imageUrl username userId",
-        })
-        .populate({
-          path: "createdBy",
-          select: "imageUrl username userId",
-        });
-
-      await broadcastRoomUpdate(app, chatId, { canSendMessages }, currentUser);
+      await broadcastRoomUpdate(
+        app,
+        chatId,
+        { canSendMessages },
+        currentUser,
+      );
 
       return reply.send({ success: true, chat: updatedChat });
     },
@@ -184,45 +169,27 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       throw app.httpErrors.unauthorized("Authentication required");
     }
     const { chatId } = request.params;
-    if (!Types.ObjectId.isValid(chatId)) {
-      throw app.httpErrors.badRequest("Invalid chat ID format");
-    }
-    const chat = await Chat.findById(chatId)
-      .populate({
-        path: "participants.user",
-        select: "imageUrl username userId",
-      })
-      .populate({
-        path: "createdBy",
-        select: "imageUrl username userId",
-      });
+    const chat = await request.server.chatService.getChatById(chatId);
     if (!chat) {
       return reply.code(404).send({ message: "Chat not found" });
     }
-    const chatInfo = chat.toObject();
-    const me = await User.findOne({ userId: clerkUserId });
+    const chatInfo: any = { ...chat };
+    const me = await getUserByClerkId(clerkUserId);
     if (!me) {
       return reply.code(404).send({ message: "User not found" });
     }
     if (request.server.chatService.isAdmin(chat, me._id)) {
-      // @ts-ignore
-      chatInfo.requests = await JoinRequest.find({
-        chat: chat._id,
-        status: "pending",
-      }).populate({
-        path: "user",
-        select: "userId username profileImageUrl _id",
-      });
+      chatInfo.requests = await getJoinRequests(chatId);
     }
     return reply.status(200).send({
       ...chatInfo,
       myRelation: chatInfo?.participants.find(
-        (p) => p.user.userId === clerkUserId,
+        (p: any) => p.user.userId === clerkUserId,
       )?.role,
     });
   });
 
-  app.get<{ Params: { chatId: string } }>("/media", async (request, reply) => {
+  app.get<{ Params: { chatId: string } }>("/media", async (request) => {
     const { chatId } = request.params;
     const mediaMessages =
       await request.server.messageService.getMediaMessages(chatId);
@@ -234,11 +201,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     const user = await getOrCreateUserById(clerkUserId);
     const { chatId } = request.params;
 
-    if (!Types.ObjectId.isValid(chatId)) {
-      throw app.httpErrors.badRequest("Invalid chat ID format");
-    }
-
-    const chat = await Chat.findById(chatId);
+    const chat = await request.server.chatService.getChatById(chatId);
     if (!chat) {
       throw app.httpErrors.notFound("Chat not found");
     }
@@ -249,22 +212,15 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     }
 
     // Check if already a participant
-    const participantExists = chat.participants.some((p) =>
-      p.user.equals(user._id),
+    const participantExists = chat.participants.some(
+      (p) => p.user.userId === user.userId,
     );
 
     if (participantExists) {
       return reply.status(200).send({ message: "Already a member" });
     }
 
-    // Add user to participants
-    chat.participants.push({
-      user: user._id,
-      role: "member", // default role for joiners
-      mutedUntil: null,
-    });
-
-    await chat.save();
+    await request.server.chatService.joinChat(chatId, user.userId);
 
     return reply.status(201).send({
       message: "Joined chat successfully",
@@ -300,7 +256,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       if (!currentUser) {
         return reply.code(404).send({ message: "User not found" });
       }
-      const chat = await Chat.findById(chatId);
+      const chat = await request.server.chatService.getChatById(chatId);
       if (!chat) {
         return reply.code(404).send({ message: "Chat not found" });
       }
@@ -310,34 +266,27 @@ export default async function chatIdRoutes(app: FastifyInstance) {
           .send({ message: "Cannot invite users to direct chats" });
       }
       const requester = chat.participants.find(
-        (p) => p.user.toString() === currentUser._id.toString(),
+        (p) => p.user.userId === currentUser.userId,
       );
 
       if (!requester || !["owner", "admin"].includes(requester.role)) {
         return reply.code(403).send({ message: "Not allowed" });
       }
-      const userToInvite = await User.findOne({
-        username: username.trim(),
-      });
+      const userToInvite = await getUserByUsername(username.trim());
 
       if (!userToInvite) {
         return reply.code(404).send({ message: "User not found" });
       }
 
       const exists = chat.participants.some(
-        (p) => p.user.toString() === userToInvite._id.toString(),
+        (p) => p.user.userId === userToInvite.userId,
       );
 
       if (exists) {
         return reply.code(400).send({ message: "User already in chat" });
       }
-      chat.participants.push({
-        user: new Types.ObjectId(userToInvite._id),
-        role: "member",
-      });
+      await request.server.chatService.joinChat(chatId, userToInvite.userId);
 
-      chat.updatedAt = new Date();
-      await chat.save();
       const messageServce = new MessageService();
       const systemMessage = await messageServce.createMessage({
         clerkUserId: clerkUserId,
@@ -352,27 +301,24 @@ export default async function chatIdRoutes(app: FastifyInstance) {
         systemMessage: systemMessage
           ? {
               content: `You were invited to the room by ${currentUser.username}`,
-              contentType: systemMessage.contentType,
-              createdAt: systemMessage.createdAt.getTime(),
+              contentType: "system",
+              createdAt: new Date(systemMessage.createdAt).getTime(),
             }
           : undefined,
       });
-      await chat.populate({
-        path: "participants.user",
-        select: "userId username _id status",
-      });
+      const updatedChat = await request.server.chatService.getChatById(chatId);
 
-      for (const participant of chat.participants) {
+      for (const participant of updatedChat!.participants) {
         app.broadcastToUser(participant.user.userId.toString(), {
           type: "invited",
           chatId,
           systemMessage: systemMessage
             ? {
                 content: `${userToInvite ? userToInvite.username : "Unknown user"} was invited to the room by ${currentUser.username}`,
-                contentType: systemMessage.contentType,
+                contentType: "system",
+                createdAt: new Date(systemMessage.createdAt).getTime(),
               }
             : undefined,
-          createdAt: systemMessage.createdAt.getTime(),
         });
       }
       app.broadcastToChat(chatId, {
@@ -391,69 +337,50 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       const clerkUserId = await getCurrentUserId(request);
       const user = await getOrCreateUserById(clerkUserId);
       const { chatId } = request.params;
-      const chat = await Chat.findById(chatId);
+      const chat = await request.server.chatService.getChatById(chatId);
       if (!chat) {
         return reply.code(404).send({ message: "Chat not found" });
       }
 
-      const participantIndex = chat.participants.findIndex((p) =>
-        p.user.equals(user._id),
+      const leavingParticipant = chat.participants.find(
+        (p) => p.user.userId === user.userId,
       );
-      if (participantIndex === -1) {
+      if (!leavingParticipant) {
         return reply
           .code(400)
           .send({ message: "You are not a member of this chat" });
       }
-      const leavingParticipant = chat.participants[participantIndex]!;
-      if (leavingParticipant.role === "owner") {
-        if (chat.participants.length === 0) {
-          // Room empty → optional: delete room'
-          //cleaning up the storage
-          await Message.deleteMany({ chatId: chat._id });
-          await chat.deleteOne();
+      const wasOwner = leavingParticipant.role === "owner";
+      const remaining = chat.participants.filter(
+        (p) => p.user.userId !== user.userId,
+      );
+
+      await request.server.chatService.leaveChat(chatId, user.userId);
+
+      if (wasOwner) {
+        if (remaining.length === 0) {
+          // Room empty → delete room
+          await request.server.chatService.destroyChat(chatId);
           return reply.send({ success: true, message: "Room deleted" });
         } else {
           // Transfer ownership to first admin/member
-          chat.participants[0].role = "owner";
+          await request.server.chatService.promoteMember(
+            chatId,
+            remaining[0]!.user.userId,
+          );
         }
       }
-      const participant = chat.participants[participantIndex];
 
-      if (!participant) {
-        throw new Error("You are not a participant in this chat");
-      }
-      chat.participants.splice(participantIndex, 1);
-      chat.updatedAt = new Date();
-      const messageService = new MessageService();
-
-      console.log(leavingParticipant);
-      const systemMessage = await messageService.createMessage({
-        clerkUserId: clerkUserId,
-        chatId,
-        content: `${user ? user.username : "Unknown user"} left the chat`,
-        contentType: "system",
-        event: "leave",
-      });
-
-      app.broadcastToChat(chatId, {
-        type: "leave-chat",
-        text: `${user ? user.username : "Unknown user"} left the chat`,
-      });
+      // The leaving user's chat list removes the chat (the "X left the
+      // chat" system message is no longer persisted or broadcast).
       app.broadcastToUser(clerkUserId, {
         type: "leave-chat",
         chatId,
-        systemMessage: systemMessage
-          ? {
-              content: `${user ? user.username : "Unknown user"} left the chat`,
-              contentType: systemMessage.contentType,
-              createdAt: systemMessage.createdAt.getTime(),
-            }
-          : undefined,
       });
-      await chat.save();
       return reply.send({ success: true });
     },
   );
+
   // POST /chats/:chatId/join-request
   app.post<{
     Params: { chatId: string };
@@ -468,7 +395,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
 
       const { chatId } = request.params;
 
-      const chat = await Chat.findById(chatId);
+      const chat = await request.server.chatService.getChatById(chatId);
 
       if (!chat) {
         throw app.httpErrors.notFound("Chat not found");
@@ -480,30 +407,16 @@ export default async function chatIdRoutes(app: FastifyInstance) {
         );
       }
 
-      const isParticipant = chat.participants.some((p) =>
-        p.user.equals(user._id),
+      const isParticipant = chat.participants.some(
+        (p) => p.user.userId === user.userId,
       );
 
       if (isParticipant) {
         throw app.httpErrors.conflict("You are already a member of this chat");
       }
 
-      const existingRequest = await JoinRequest.findOne({
-        chat: chat._id,
-        user: user._id,
-        status: "pending",
-      });
-
-      if (existingRequest) {
-        throw app.httpErrors.conflict("Join request already pending");
-      }
-
-      // 6️⃣ Create join request
-      const joinRequest = await JoinRequest.create({
-        chat: chat._id,
-        user: user._id,
-        status: "pending",
-      });
+      // Create join request (throws RequestError when one is already pending)
+      const joinRequest = await createJoinRequest(chatId, clerkUserId);
 
       // 7️⃣ Notify admins (WS)
       for (const participant of chat.participants) {
@@ -520,8 +433,8 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       }
 
       return reply.code(201).send({
-        status: "pending",
-        requestId: joinRequest._id,
+        status: joinRequest.status,
+        requestId: joinRequest.requestId,
       });
     } catch (err) {
       request.log.error(err, "Failed to create join request");
@@ -532,7 +445,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
   // GET /chats/:chatId/requests
   app.get<{
     Params: { chatId: string };
-  }>("/requests", async (request, reply) => {
+  }>("/requests", async (request) => {
     try {
       // 1️⃣ Auth
       const clerkUserId = await getCurrentUserId(request);
@@ -545,7 +458,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       const { chatId } = request.params;
 
       // 2️⃣ Fetch chat
-      const chat = await Chat.findById(chatId);
+      const chat = await request.server.chatService.getChatById(chatId);
 
       if (!chat) {
         throw app.httpErrors.notFound("Chat not found");
@@ -559,35 +472,16 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       }
 
       // 4️⃣ Check admin / owner
-      const me = chat.participants.find((p) => p.user.equals(currentUser._id));
+      const me = chat.participants.find(
+        (p) => p.user.userId === currentUser.userId,
+      );
 
       if (!me || !["admin", "owner"].includes(me.role)) {
         throw app.httpErrors.forbidden("Only admins can view join requests");
       }
 
-      // 5️⃣ Fetch pending requests
-      const requests = await JoinRequest.find({
-        chat: chat._id,
-        status: "pending",
-      })
-        .populate({
-          path: "user",
-          select: "userId username firstName profileImageUrl",
-        })
-        .sort({ createdAt: 1 }) // oldest first
-        .lean();
-
-      // 6️⃣ Format response
-      return requests.map((req) => ({
-        requestId: req._id.toString(),
-        requestedAt: req.createdAt,
-        user: {
-          userId: req.user.userId,
-          username: req.user.username,
-          firstName: req.user.firstName,
-          imageUrl: req.user.profileImageUrl,
-        },
-      }));
+      // 5️⃣ Fetch pending requests (oldest first)
+      return getJoinRequests(chatId);
     } catch (err) {
       request.log.error(err, "Failed to load join requests");
       throw err;
@@ -609,53 +503,31 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       app.log.info(
         `Processing join request ${requestId} for chat ${chatId} with action ${action} by user ${currentUser.username}`,
       );
-      const chat = await Chat.findById(chatId);
+      const chat = await request.server.chatService.getChatById(chatId);
       if (!chat) {
         throw app.httpErrors.notFound("Chat not found");
       }
-      const me = chat.participants.find((p) => p.user.equals(currentUser._id));
+      const me = chat.participants.find(
+        (p) => p.user.userId === currentUser.userId,
+      );
       if (!me || !["admin", "owner"].includes(me.role)) {
         throw app.httpErrors.forbidden("Only admins can manage join requests");
       }
-      const joinRequest = await JoinRequest.findById(requestId);
-      if (!joinRequest || !joinRequest.chat.equals(chat._id)) {
-        throw app.httpErrors.notFound("Join request not found");
-      }
-      if (joinRequest.status !== "pending") {
-        throw app.httpErrors.badRequest("Join request already processed");
-      }
-      if (action === "accept") {
-        // Add user to chat participants
-        chat.participants.push({
-          user: joinRequest.user,
-          role: "member",
+
+      const requesterId = await getJoinRequestUser(requestId);
+      await respondToJoinRequest({
+        chatId,
+        requestId,
+        action,
+        clerkUserId,
+      });
+
+      if (requesterId) {
+        app.broadcastToUser(requesterId, {
+          type: "join-request-updated",
+          chatId: chat._id.toString(),
+          status: action === "accept" ? "accepted" : "rejected",
         });
-        await chat.save();
-        joinRequest.status = "approved";
-        await joinRequest.save();
-        // Notify requester
-        const requester = await User.findById(joinRequest.user);
-        if (requester) {
-          app.broadcastToUser(requester.userId, {
-            type: "join-request-updated",
-            chatId: chat._id.toString(),
-            status: "accepted",
-          });
-        }
-      } else if (action === "reject") {
-        joinRequest.status = "rejected";
-        await joinRequest.save();
-        // Notify requester
-        const requester = await User.findById(joinRequest.user);
-        if (requester) {
-          app.broadcastToUser(requester.userId, {
-            type: "join-request-updated",
-            chatId: chat._id.toString(),
-            status: "rejected",
-          });
-        }
-      } else {
-        throw app.httpErrors.badRequest("Invalid action");
       }
       return reply.send({ success: true });
     } catch (err) {
@@ -674,40 +546,35 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       }
       const { chatId } = request.params;
       const { targettedUserId } = request.body;
-      const chat = await Chat.findById(chatId).populate({
-        path: "participants.user",
-        select: "userId username _id",
-      });
+      const chat = await request.server.chatService.getChatById(chatId);
       if (!chat) {
         return reply.code(404).send({ message: "Chat not found" });
       }
 
-      const isAdmin = request.server.chatService.isAdmin(chat, currentUser._id);
+      const isAdmin = request.server.chatService.isAdmin(
+        chat,
+        currentUser.userId,
+      );
       if (!isAdmin) {
         return reply.code(403).send({ message: "Not allowed" });
       }
-      const participantIndex = chat.participants.findIndex((p) =>
-        p.user.equals(targettedUserId),
+      const targetParticipant = chat.participants.find(
+        (p) => p.user.userId === targettedUserId,
       );
 
-      if (participantIndex === -1) {
+      if (!targetParticipant) {
         return reply.code(404).send({ message: "Target user not in chat" });
       }
 
-      const targetParticipant = chat.participants[participantIndex];
-
       // Prevent kicking the owner
-      if (targetParticipant && targetParticipant.role === "owner") {
+      if (targetParticipant.role === "owner") {
         return reply.code(403).send({ message: "Cannot kick the owner" });
       }
 
-      // Remove participant
-      chat.participants.splice(participantIndex, 1);
+      await request.server.chatService.leaveChat(chatId, targettedUserId);
 
-      chat.updatedAt = new Date();
-      await chat.save();
       const messageServce = new MessageService();
-      const targetUser = await User.findOne({ userId: targettedUserId });
+      const targetUser = await getUserByClerkId(targettedUserId);
 
       const systemMessage = await messageServce.createMessage({
         clerkUserId: clerkUserId,
@@ -728,13 +595,14 @@ export default async function chatIdRoutes(app: FastifyInstance) {
                 _id: currentUser._id.toString(),
                 username: currentUser.username,
               },
-              createdAt: systemMessage.createdAt.getTime(),
+              createdAt: new Date(systemMessage.createdAt).getTime(),
             }
           : undefined,
       } as any;
       app.broadcastToUser(targettedUserId, kickPayload);
 
-      for (const participant of chat.participants) {
+      const updatedChat = await request.server.chatService.getChatById(chatId);
+      for (const participant of updatedChat!.participants) {
         const kickBroadcastPayload = {
           type: "kicked",
           chatId,
@@ -746,7 +614,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
                   _id: currentUser._id.toString(),
                   username: currentUser.username,
                 },
-                createdAt: systemMessage.createdAt.getTime(),
+                createdAt: new Date(systemMessage.createdAt).getTime(),
               }
             : undefined,
         } as any;
@@ -766,5 +634,124 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       return reply.send({ success: true });
     },
   );
+
+  // PUT /chats/:chatId/members/:targetUserId/role — change a member's role
+  // (owner only; e.g. member <-> admin). Posts a system row so the room sees
+  // who was promoted/demoted.
+  app.put<{
+    Params: { chatId: string; targetUserId: string };
+    Body: { role: "admin" | "member" };
+  }>("/members/:targetUserId/role", async (request, reply) => {
+    const clerkUserId = await getCurrentUserId(request);
+    const currentUser = await getOrCreateUserById(clerkUserId);
+    const { chatId, targetUserId } = request.params;
+    const { role } = request.body;
+
+    const chat = await request.server.chatService.getChatById(chatId);
+    if (!chat) {
+      throw app.httpErrors.notFound("Chat not found");
+    }
+    if (chat.access === "direct") {
+      throw app.httpErrors.badRequest("Cannot change roles in direct chats");
+    }
+    if (!request.server.chatService.isOwner(chat, currentUser.userId)) {
+      throw app.httpErrors.forbidden("Only the owner can change roles");
+    }
+    if (role !== "admin" && role !== "member") {
+      throw app.httpErrors.badRequest("Role must be 'admin' or 'member'");
+    }
+
+    const target = chat.participants.find(
+      (p) => p.user.userId === targetUserId,
+    );
+    if (!target) {
+      throw app.httpErrors.notFound("Target user not in chat");
+    }
+    if (target.role === "owner") {
+      throw app.httpErrors.forbidden("Cannot change the owner's role");
+    }
+    if (targetUserId === currentUser.userId) {
+      throw app.httpErrors.badRequest("You cannot change your own role");
+    }
+    if (target.role === role) {
+      return reply.send({ success: true });
+    }
+
+    await request.server.chatService.setRole(chatId, targetUserId, role);
+
+    const messageService = new MessageService();
+    await messageService.createMessage({
+      clerkUserId: clerkUserId,
+      chatId,
+      content:
+        role === "admin"
+          ? `${target.user.username} was made an admin by ${currentUser.username}`
+          : `${target.user.username} is no longer an admin`,
+      contentType: "system",
+      event: "room-update",
+    });
+
+    // Chat-list push so open RoomDetails screens refresh their roles live.
+    const roleUpdate = { userId: targetUserId, role };
+    for (const participant of chat.participants) {
+      app.broadcastToUser(participant.user.userId, {
+        type: "room-update",
+        chatId,
+        updates: { roleChanged: roleUpdate },
+      });
+    }
+
+    app.broadcastToChat(chatId, {
+      type: "room-update",
+      text:
+        role === "admin"
+          ? `${target.user.username} was made an admin by ${currentUser.username}`
+          : `${target.user.username} is no longer an admin`,
+      createdAt: Date.now(),
+    });
+
+    return reply.send({ success: true });
+  });
+
   app.register(messagesRoutes, { prefix: "/messages" });
+
+  // ── Encrypted dictionary ("code words") ──────────────────────────────
+  // Stores/returns opaque E2E blobs only; the server never decrypts. See
+  // DictionaryService for details on the trust model.
+
+  app.get<{ Params: { chatId: string } }>(
+    "/dictionary",
+    async (request, reply) => {
+      const clerkUserId = await getCurrentUserId(request);
+      const { chatId } = request.params;
+      const context = await dictionaryService.getDictionary(
+        chatId,
+        clerkUserId,
+      );
+      return reply.send(context);
+    },
+  );
+
+  app.put<{ Params: { chatId: string }; Body: { dictionary?: any } }>(
+    "/dictionary",
+    async (request, reply) => {
+      const clerkUserId = await getCurrentUserId(request);
+      const { chatId } = request.params;
+      const payload = request.body?.dictionary;
+      const result = await dictionaryService.saveDictionary(
+        chatId,
+        clerkUserId,
+        payload,
+      );
+
+      // Content-free ping so open chat clients re-fetch the dictionary.
+      app.broadcastToChat(chatId, {
+        type: "dictionary-update",
+        chatId,
+        version: result.version,
+      });
+
+      return reply.send(result);
+    },
+  );
 }

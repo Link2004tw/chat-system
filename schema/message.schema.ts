@@ -88,7 +88,7 @@ messageSchema.index({ chat: 1, replyTo: 1 });
 messageSchema.index({ contentType: 1, chat: 1 });
 
 messageSchema.set("toJSON", {
-  transform(doc, ret) {
+  transform(_doc, ret) {
     delete ret.iv;
     delete ret.authTag;
     return ret;

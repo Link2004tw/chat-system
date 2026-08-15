@@ -1,7 +1,5 @@
 // src/routes/chats/dm.route.ts
 import type { FastifyInstance } from "fastify";
-import { Types } from "mongoose";
-import { Chat } from "../../schema/chat.schema.js";
 import { getOrCreateUserById } from "../../services/user.service.js";
 
 export default async function dmRoutes(app: FastifyInstance) {
@@ -34,35 +32,24 @@ export default async function dmRoutes(app: FastifyInstance) {
       throw app.httpErrors.forbidden("You must be friends to start a DM");
     }
 
-    const ids = [currentUser._id, targetUser._id].sort((a, b) =>
-      a.toString().localeCompare(b.toString()),
-    );
-    const dmKey = ids.join("_");
-
-    let chat = await Chat.findOne({ dmKey }).select("_id");
+    // Firestore DMs use the sorted Clerk-ID pair as the doc id, so a
+    // get-or-create is atomic. Check existence to report `isNew`.
+    const dmKey = [clerkUserId, userId].sort().join("_");
+    const existing = await request.server.chatService.getChatById(dmKey);
     let isNew = false;
-
-    if (!chat) {
-      chat = await Chat.create({
-        access: "direct",
-        participants: ids.map((id) => ({
-          user: new Types.ObjectId(id),
-          role: "member",
-          mutedUntil: null,
-        })),
-        createdBy: currentUser._id,
-      });
+    if (!existing) {
+      await request.server.chatService.getOrCreateDMIds(clerkUserId, userId);
       isNew = true;
     }
 
     return reply.code(isNew ? 201 : 200).send({
-      chatId: chat._id.toString(),
+      chatId: dmKey,
       isNew,
     });
   });
 
   // GET /api/dm/conversations - Get list of 1:1 chats with last message preview
-  app.get("/conversations", async (request, reply) => {
+  app.get("/conversations", async (request) => {
     const clerkUserId = await getCurrentUserId(request);
 
     const currentUser = await getOrCreateUserById(clerkUserId);
@@ -71,35 +58,28 @@ export default async function dmRoutes(app: FastifyInstance) {
     }
 
     // 1. Find all private chats where user is a participant
-    const chats = await Chat.find({
-      access: "direct",
-      "participants.user": currentUser._id, // nested user field
-    })
-      .populate({
-        path: "participants.user",
-        match: { _id: { $ne: currentUser._id } }, // only the other person
-        select: "_id clerkId username firstName imageUrl",
-      })
-      .sort({ updatedAt: -1 })
-      .lean();
+    const chats = await request.server.chatService.getUserChats(clerkUserId);
+    const dms = chats
+      .filter((chat: any) => chat.access === "direct")
+      .sort(
+        (a: any, b: any) =>
+          Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
+      );
 
     // 2. Format DM conversations
-    const conversations = chats.map((chat: any) => {
+    const conversations = dms.map((chat: any) => {
       // There should be only one "other" participant
       const otherParticipant = chat.participants.find(
-        (p: any) => p.user && !p.user._id.equals(currentUser._id),
+        (p: any) => p.user.userId !== clerkUserId,
       );
 
       return {
-        chatId: chat._id.toString(),
+        chatId: chat._id,
         otherUser: otherParticipant
           ? {
-              clerkId: otherParticipant.user.clerkId,
-              name:
-                otherParticipant.user.firstName ||
-                otherParticipant.user.username ||
-                "User",
-              imageUrl: otherParticipant.user.imageUrl,
+              clerkId: otherParticipant.user.userId,
+              name: otherParticipant.user.username || "User",
+              imageUrl: otherParticipant.user.profileImageUrl || null,
             }
           : null,
         updatedAt: chat.updatedAt,

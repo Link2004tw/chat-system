@@ -1,0 +1,96 @@
+// FCM push notifications (task 28).
+//
+// Deliberately self-contained and failure-safe:
+//  - firebase-admin is initialized lazily, only when a push is actually
+//    attempted AND the Firebase service-account env vars are set
+//    (FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY —
+//    see utils/serviceAccount.ts). Without them, every send is a silent
+//    no-op, so the backend runs unchanged until push credentials are
+//    configured.
+//  - If Firebase is configured but the FCM send fails, we log and swallow
+//    the error — push must never break the chat flow.
+
+import { cert, getApps, initializeApp } from "firebase-admin/app";
+import type { App as FirebaseApp } from "firebase-admin/app";
+import { getMessaging } from "firebase-admin/messaging";
+import { getPushTokens } from "../db/users.store.js";
+import { getServiceAccountJson } from "../utils/serviceAccount.js";
+
+let _app: FirebaseApp | null = null;
+let _warned = false;
+
+function app(): FirebaseApp | null {
+  if (_app) return _app;
+  const serviceAccount = getServiceAccountJson();
+  if (!serviceAccount) {
+    if (!_warned) {
+      console.warn(
+        "[push] FIREBASE_PROJECT_ID/CLIENT_EMAIL/PRIVATE_KEY not set — push notifications disabled",
+      );
+      _warned = true;
+    }
+    return null;
+  }
+  try {
+    _app =
+      getApps()[0] ??
+      initializeApp({
+        credential: cert(serviceAccount),
+      });
+    return _app;
+  } catch (err) {
+    console.error("[push] Failed to initialize Firebase:", err);
+    return null;
+  }
+}
+
+export interface NewMessagePushInput {
+  chatId: string;
+  chatName: string; // room name, or the other user's name for DMs
+  senderClerkId: string;
+  senderName: string;
+  content: string; // decrypted message text (or "📷 Photo" for media)
+}
+
+/**
+ * Sends an FCM notification about a new message to every recipient in
+ * [recipientClerkIds] except the sender (device tokens were registered via
+ * `POST /user/push-token`).
+ *
+ * Silent no-op when Firebase isn't configured, no recipients have tokens,
+ * or the send fails — push must never break the message flow.
+ */
+export async function sendNewMessagePush(
+  input: NewMessagePushInput,
+  recipientClerkIds: string[],
+) {
+  const firebaseApp = app();
+  if (!firebaseApp) return;
+
+  try {
+    const others = recipientClerkIds.filter((id) => id !== input.senderClerkId);
+    if (others.length === 0) return;
+
+    const tokens = await getPushTokens(others);
+    if (tokens.length === 0) return;
+
+    const response = await getMessaging(firebaseApp).sendEachForMulticast({
+      notification: {
+        title: input.chatName || "New message",
+        body: `${input.senderName}: ${input.content}`,
+      },
+      data: {
+        chatId: input.chatId,
+        type: "new-message",
+      },
+      tokens,
+    });
+    if (response.failureCount > 0) {
+      console.warn(
+        `[push] ${response.failureCount}/${response.successCount + response.failureCount} sends failed`,
+      );
+    }
+  } catch (err) {
+    console.error("[push] send failed:", err);
+  }
+}

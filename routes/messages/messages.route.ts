@@ -1,7 +1,6 @@
 import type { FastifyInstance } from "fastify";
-import { Types } from "mongoose";
 import { getOrCreateUserById } from "../../services/user.service.js";
-import { Chat } from "../../schema/chat.schema.js";
+import { getChatById } from "../../db/chats.store.js";
 
 interface SendMessageBody {
   content: string;
@@ -23,16 +22,12 @@ export default async function messagesRoutes(app: FastifyInstance) {
   app.get<{
     Params: { chatId: string };
     Querystring: { limit?: string; before?: string };
-  }>("/", async (request, reply) => {
+  }>("/", async (request) => {
     // 1. Get authenticated Clerk user ID
     const clerkUserId = await getCurrentUserId(request);
 
     // 2. Extract params and query
     const { chatId } = request.params;
-
-    if (!Types.ObjectId.isValid(chatId)) {
-      throw app.httpErrors.badRequest("Invalid chat ID format");
-    }
 
     const rawLimit = request.query.limit;
     const limit = rawLimit ? parseInt(rawLimit) : 50;
@@ -48,14 +43,14 @@ export default async function messagesRoutes(app: FastifyInstance) {
     // 3. Verify user is a participant
     const user = await getOrCreateUserById(clerkUserId);
 
-    const chat = await Chat.findById(chatId);
+    const chat = await getChatById(chatId);
     if (!chat) {
       throw app.httpErrors.notFound("Chat not found");
     }
 
     // Check if user is already a participant
-    const participantExists = chat.participants.some((p) =>
-      p.user.equals(user._id),
+    const participantExists = chat.participants.some(
+      (p) => p.user.userId === user.userId,
     );
 
     if (!participantExists) {
@@ -63,19 +58,23 @@ export default async function messagesRoutes(app: FastifyInstance) {
         throw app.httpErrors.forbidden("You are not a member of this chat");
       }
       // Add user as a member if not already in chat
-      chat.participants.push({
-        user: user._id,
-        role: "member",
-        mutedUntil: null,
-      });
-      await chat.save();
+      await request.server.chatService.joinChat(chatId, user.userId);
     }
 
-    const roomName = await request.server.chatService.getRoomName(chatId);
+    const roomName = await request.server.chatService.getRoomName(
+      chatId,
+      clerkUserId,
+    );
 
-    // 4. Fetch messages using your MessageService
+    // 4. Fetch messages using your MessageService (hiding messages the
+    //    caller deleted for themselves).
     const { messages, hasMore, nextCursor } =
-      await request.server.messageService.getMessages(chatId, limit, before);
+      await request.server.messageService.getMessages(
+        chatId,
+        limit,
+        before,
+        clerkUserId,
+      );
 
     // 5. Return messages in chronological order
     return {
@@ -111,7 +110,7 @@ export default async function messagesRoutes(app: FastifyInstance) {
   app.patch<{
     Params: { chatId: string; messageId: string };
     Body: EditMessageBody;
-  }>("/:messageId", async (request, reply) => {
+  }>("/:messageId", async (request) => {
     const clerkUserId = await getCurrentUserId(request);
     const { messageId } = request.params;
     const { content } = request.body;
@@ -131,6 +130,21 @@ export default async function messagesRoutes(app: FastifyInstance) {
       const { messageId } = request.params;
 
       const result = await request.server.messageService.deleteMessage({
+        messageId,
+        clerkUserId,
+      });
+
+      return reply.status(200).send(result);
+    },
+  );
+
+  app.post<{ Params: { chatId: string; messageId: string } }>(
+    "/:messageId/delete-for-me",
+    async (request, reply) => {
+      const clerkUserId = await getCurrentUserId(request);
+      const { messageId } = request.params;
+
+      const result = await request.server.messageService.markDeletedForUser({
         messageId,
         clerkUserId,
       });

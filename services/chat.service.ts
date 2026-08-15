@@ -1,29 +1,43 @@
-// src/services/chat.service.ts
-import { Message } from "../schema/message.schema.js";
-import { getOrCreateUserById } from "./user.service.js";
-import { Types } from "mongoose";
-import { Chat, type IChat } from "../schema/chat.schema.js";
-import type { IParticipant } from "../schema/participants.schema.js";
-import { User } from "../schema/user.schema.js";
+// Firestore-backed chat service — cutover (phase 7). Thin delegate over
+// `db/chats.store.ts` and `db/messages.store.ts`. The class API (method
+// names + argument shapes) is unchanged so routes and WS plugins keep
+// working; user references are Clerk IDs now (was Mongo ObjectIds).
+
+import {
+  addMember,
+  canSendMessage as storeCanSendMessage,
+  createGroupChat as storeCreateGroupChat,
+  deleteChat,
+  getChatById,
+  getChatByName,
+  getChatSummaries,
+  getOrCreateDM,
+  getOrCreateDMIds,
+  getOrCreateDMs,
+  getRoomName,
+  getSharedRoomCount,
+  getUnreadCountForUser,
+  getUserChats,
+  isAdmin as storeIsAdmin,
+  isOwner as storeIsOwner,
+  isUserInChat as storeIsUserInChat,
+  makeAsRead,
+  removeMember,
+  renameChat,
+  searchChats,
+  setMemberRole,
+  updateChatAccess,
+  updateChatSendPolicy,
+  type ChatView,
+} from "../db/chats.store.js";
+import { createMessage as storeCreateMessage } from "../db/messages.store.js";
 
 export class ChatService {
-  constructor() {}
-
   // -------------------------
   // Get all chats a user is in
   // -------------------------
   async getUserChats(clerkUserId: string) {
-    const user = await getOrCreateUserById(clerkUserId);
-
-    const chats = await Chat.find({ "participants.user": user._id })
-      .populate({
-        path: "participants.user",
-        select: "username profileImageUrl",
-      })
-      .sort({ createdAt: -1 })
-      .lean();
-
-    return chats;
+    return getUserChats(clerkUserId);
   }
 
   // -------------------------
@@ -36,31 +50,12 @@ export class ChatService {
     access: "public" | "private" | "protected" = "public",
     canSendMessages: "everyone" | "admins" = "everyone",
   ) {
-    const allIds = [id, ...participantIds];
-    const uniqueIds = [...new Set(allIds)];
-
-    const users = await Promise.all(uniqueIds.map((id) => User.findById(id)));
-
-    // Map to participant objects with roles
-    const participants: IParticipant[] = users.map((user) => ({
-      user: user._id,
-      role: user._id.toString() === id ? "owner" : "member", // creator is owner
-      mutedUntil: null,
-    }));
-
-    const chat = await Chat.create({
+    return storeCreateGroupChat({
+      creatorId: id,
       name: name.trim(),
-      participants,
-      access: access,
-      createdBy: new Types.ObjectId(
-        users.find((u) => u._id.toString() === id)?._id,
-      ),
+      memberIds: participantIds,
+      access,
       canSendMessages,
-    });
-
-    return await chat.populate({
-      path: "participants.user",
-      select: "username profileImageUrl",
     });
   }
 
@@ -68,37 +63,15 @@ export class ChatService {
   // Get chat by name
   // -------------------------
   async getChatByName(name: string) {
-    const chat = await Chat.findOne({ name })
-      .populate({
-        path: "participants.user",
-        select: "username profileImageUrl",
-      })
-      .lean();
-
-    return chat;
+    return getChatByName(name);
   }
 
   // -------------------------
   // Get chat messages with pagination
   // -------------------------
   async getChatMessages(chatId: string, limit = 50, before?: string) {
-    const query: any = { chat: chatId };
-    if (before) query.createdAt = { $lt: new Date(before) };
-
-    const messages = await Message.find(query)
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .populate([
-        { path: "author", select: "username profileImageUrl" },
-        {
-          path: "replyTo",
-          select: "content author createdAt",
-          populate: { path: "author", select: "username profileImageUrl" },
-        },
-      ])
-      .lean();
-
-    return messages.reverse(); // chronological order
+    const { getMessages } = await import("../db/messages.store.js");
+    return getMessages(chatId, limit, before);
   }
 
   // -------------------------
@@ -112,233 +85,126 @@ export class ChatService {
     event?: "join" | "leave" | "kick" | "invite" | "room-update",
     replyToMessageId?: string,
   ) {
-    const author = await getOrCreateUserById(clerkUserId);
-
-    const chat = await Chat.findOne({
-      _id: chatId,
-      "participants.user": author._id,
-    });
-    if (!chat) throw new Error("User not in chat or chat not found");
-
-    // Optional: check permissions
-    // const participant = chat.participants.find((p) =>
-    //   p.user.equals(author._id),
-    // );
-
-    if (!this.canSendMessage(chat, author._id)) {
-      throw new Error(
-        "You do not have permission to send messages in this chat",
-      );
-    }
-
-    const message = await Message.create({
+    return storeCreateMessage({
+      clerkUserId,
+      chatId,
       content,
-      author: author._id,
-      chat: chatId,
       contentType,
-      replyTo: replyToMessageId || null,
+      ...(event ? { event } : {}),
+      replyToMessageId: replyToMessageId || null,
     });
-
-    chat.lastMessage = message._id;
-    chat.lastMessageAt = new Date();
-    await chat.save();
-
-    return await message.populate([
-      { path: "author", select: "username profileImageUrl" },
-      {
-        path: "replyTo",
-        select: "content author createdAt",
-        populate: { path: "author", select: "username profileImageUrl" },
-      },
-    ]);
   }
 
   // -------------------------
   // Get or create DM chat
   // -------------------------
   async getOrCreateDM(userAId: string, userBId: string) {
-    const ids = [userAId, userBId].sort();
-    const dmKey = ids.join("_");
-
-    let chat = await Chat.findOne({ dmKey });
-
-    if (!chat) {
-      chat = await Chat.create({
-        access: "direct",
-        participants: ids.map((id) => ({
-          user: new Types.ObjectId(id),
-          role: "member",
-        })),
-        createdBy: new Types.ObjectId(ids[0]),
-        canSendMessages: "everyone",
-      });
-    }
-
-    return chat;
+    return getOrCreateDM(userAId, userBId);
   }
 
   async getOrCreateDMIds(userAId: string, userBId: string) {
-    const ids = [userAId, userBId].sort();
-    const dmKey = ids.join("_");
-
-    let chat = await Chat.findOne({ dmKey }).select("_id");
-
-    if (!chat) {
-      chat = await Chat.create({
-        access: "direct",
-        participants: ids.map((id) => ({
-          user: new Types.ObjectId(id),
-          role: "member",
-        })),
-        createdBy: new Types.ObjectId(ids[0]),
-        canSendMessages: "everyone",
-      });
-    }
-
-    return chat;
+    return getOrCreateDMIds(userAId, userBId);
   }
 
   // Get or create multiple DMs for a user with a list of friends
   async getOrCreateDMs(userId: string, friendIds: string[]): Promise<string[]> {
-    const chats = await Promise.all(
-      friendIds.map((friendId) => this.getOrCreateDMIds(userId, friendId)),
-    );
-    return chats.map((chat) => chat._id.toString());
+    return getOrCreateDMs(userId, friendIds);
   }
 
   async getChatById(chatId: string) {
-    const chat = await Chat.findById(chatId).populate({
-      path: "participants.user",
-      select: "username profileImageUrl userId status",
-    });
-    return chat;
+    return getChatById(chatId);
   }
 
-  isUserInChat(chat: IChat, userId: Types.ObjectId): boolean {
-    return chat.participants.some((p) => p.user.equals(userId));
+  isUserInChat(chat: ChatView, userId: string): boolean {
+    return storeIsUserInChat(chat, userId);
   }
   // -------------------------
   // Permission helpers
   // -------------------------
-  isOwner(chat: IChat, userId: Types.ObjectId) {
-    return chat.participants.some(
-      (p) => p.user.equals(userId) && p.role === "owner",
-    );
+  isOwner(chat: ChatView, userId: string) {
+    return storeIsOwner(chat, userId);
   }
 
-  isAdmin(chat: IChat, userId: Types.ObjectId) {
-    return chat.participants.some(
-      (p) =>
-        p.user.equals(userId) && (p.role === "owner" || p.role === "admin"),
-    );
+  isAdmin(chat: ChatView, userId: string) {
+    return storeIsAdmin(chat, userId);
   }
 
-  canSendMessage(chat: IChat, userId: Types.ObjectId) {
-    const participant = chat.participants.find((p) => p.user.equals(userId));
-
-    // Not a participant → cannot send
-    if (!participant) return false;
-
-    // Guests cannot send
-    if (participant.role === "guest") return false;
-
-    // If user was kicked but kept as read-only
-    if (participant.isKicked) return false;
-
-    // If user is muted
-    if (participant.mutedUntil && participant.mutedUntil > new Date()) {
-      return false;
-    }
-
-    // 🔒 Room-level permission control
-    if (chat.canSendMessages === "admins") {
-      if (participant.role !== "admin" && participant.role !== "owner") {
-        return false;
-      }
-    }
-
-    return true;
+  canSendMessage(chat: ChatView, userId: string) {
+    return storeCanSendMessage(chat, userId);
   }
 
   // -------------------------
   // Get chat name by ID
   // -------------------------
-  async getRoomName(chatId: string) {
-    const chat = await Chat.findById(chatId).lean();
-    if (!chat) throw new Error("Chat not found");
-    if (chat.access !== "direct") return chat.name;
-    //if (chat.participants.length === 2)
-    const other = chat.participants.find((p) => !p.user.equals(chat.createdBy));
-
-    if (!other) return "DM Chat";
-
-    const user = await User.findById(other.user).select("username").lean();
-
-    return user?.username ?? "DM Chat";
+  async getRoomName(chatId: string, viewerId?: string) {
+    return getRoomName(chatId, viewerId);
   }
-  async getUnreadCountForUser(
+
+  async getUnreadCountForUser(chatId: string, id: string): Promise<number> {
+    return getUnreadCountForUser(chatId, id);
+  }
+
+  async makeAsRead(chatId: string, userId: string) {
+    return makeAsRead(chatId, userId);
+  }
+
+  // ── Route-facing helpers (phase 7) ────────────────────────────────────
+
+  /** `/chats/all` shape for the chat list. */
+  async getSummaries(clerkUserId: string) {
+    return getChatSummaries(clerkUserId);
+  }
+
+  /** `/chats/search` — public/protected rooms matching a prefix. */
+  async search(q: string, clerkUserId: string) {
+    return searchChats(q, clerkUserId);
+  }
+
+  async joinChat(chatId: string, clerkUserId: string) {
+    return addMember(chatId, clerkUserId, "member");
+  }
+
+  async leaveChat(chatId: string, clerkUserId: string) {
+    return removeMember(chatId, clerkUserId);
+  }
+
+  async promoteMember(chatId: string, clerkUserId: string) {
+    return setMemberRole(chatId, clerkUserId, "owner");
+  }
+
+  /** Sets a member's role (owner only; e.g. member <-> admin). */
+  async setRole(
     chatId: string,
-    id: Types.ObjectId,
-  ): Promise<number> {
-    const chat = await Chat.findOne({
-      _id: new Types.ObjectId(chatId),
-      "participants.user": id,
-    }).select("participants");
-
-    if (!chat) {
-      throw new Error("Chat not found or user not a participant");
-    }
-
-    const participant = chat.participants.find((p) => p.user.equals(id));
-
-    if (!participant) {
-      throw new Error("Participant not found");
-    }
-
-    const query: any = {
-      chat: chat._id,
-      author: { $ne: id }, // don't count own messages
-    };
-
-    // Case 1: user has read before
-    if (participant.lastReadMessage) {
-      query._id = { $gt: participant.lastReadMessage };
-    }
-
-    // Case 2: user never read → count everything
-    // (no extra condition needed)
-
-    return await Message.countDocuments(query);
+    targetUserId: string,
+    role: "admin" | "member",
+  ) {
+    return setMemberRole(chatId, targetUserId, role);
   }
-  async makeAsRead(chatId: string, userId: Types.ObjectId) {
-    //  Get latest message in chat
-    const lastMessage = await Message.findOne({
-      chat: new Types.ObjectId(chatId),
-    })
-      .sort({ createdAt: -1 })
-      .select("_id");
 
-    if (!lastMessage) {
-      return { updated: false, reason: "no-messages" };
-    }
+  async setChatName(chatId: string, name: string) {
+    return renameChat(chatId, name);
+  }
 
-    // 2️ Update participant entry
-    const result = await Chat.updateOne(
-      {
-        _id: new Types.ObjectId(chatId),
-        "participants.user": userId,
-      },
-      {
-        $set: {
-          "participants.$.lastReadMessage": lastMessage._id,
-          "participants.$.lastReadAt": new Date(),
-        },
-      },
-    );
+  async setChatAccess(
+    chatId: string,
+    access: "private" | "public" | "protected",
+    inviteCode?: string,
+  ) {
+    return updateChatAccess(chatId, access, inviteCode);
+  }
 
-    return {
-      updated: result.modifiedCount > 0,
-      lastReadMessage: lastMessage._id,
-    };
+  async setChatSendPolicy(
+    chatId: string,
+    canSendMessages: "everyone" | "admins",
+  ) {
+    return updateChatSendPolicy(chatId, canSendMessages);
+  }
+
+  async destroyChat(chatId: string) {
+    return deleteChat(chatId);
+  }
+
+  async sharedRoomCount(a: string, b: string) {
+    return getSharedRoomCount(a, b);
   }
 }

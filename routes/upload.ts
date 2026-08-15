@@ -2,9 +2,6 @@
 
 import type { FastifyInstance } from "fastify";
 import cloudinary from "../lib/cloudinary.js";
-import streamifier from "streamifier";
-
-const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
 
 export async function uploadRoutes(fastify: FastifyInstance) {
   fastify.post<{
@@ -13,9 +10,11 @@ export async function uploadRoutes(fastify: FastifyInstance) {
       url?: string;
       public_id?: string;
       fileName?: string;
+      mimeType?: string;
+      size?: number;
       error?: string;
     };
-  }>("/api/upload", async (request, reply) => {
+  }>("/upload", async (request, reply) => {
     const data = await request.file();
 
     if (!data) {
@@ -25,7 +24,7 @@ export async function uploadRoutes(fastify: FastifyInstance) {
     }
 
     // Basic validations
-    if (data.file.truncated || data.file.file.truncated) {
+    if (data.file.truncated) {
       return reply
         .code(413)
         .send({ success: false, error: "File too large (max 10MB)" });
@@ -47,8 +46,8 @@ export async function uploadRoutes(fastify: FastifyInstance) {
           }
         );
 
-        // Pipe buffer → stream → Cloudinary
-        streamifier.createReadStream(data.file).pipe(uploadStream);
+        // Pipe stream → Cloudinary
+        data.file.pipe(uploadStream);
       });
 
       return reply.send({
@@ -57,7 +56,7 @@ export async function uploadRoutes(fastify: FastifyInstance) {
         public_id: uploadResult.public_id,
         fileName: data.filename,
         mimeType: data.mimetype,
-        size: data.file.file.bytesRead,
+        size: data.file.bytesRead,
       });
     } catch (err: any) {
       fastify.log.error(err);

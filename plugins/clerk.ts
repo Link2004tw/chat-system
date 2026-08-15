@@ -7,9 +7,6 @@ import "dotenv/config";
 const clerkAuthPlugin = fp(async (fastify: FastifyInstance) => {
   await fastify.register(clerkPlugin);
   fastify.decorate("requireAuth", async (request: any, reply: any) => {
-    console.log("Checking authentication...");
-    console.log("Request headers:", request);
-    console.log("Request headers:", request.headers);
     const auth = getAuth(request);
 
     if (!auth.userId) {

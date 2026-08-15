@@ -8,10 +8,52 @@ import {
 import { getOrCreateUserById } from "../services/user.service.js";
 import { verifyToken } from "@clerk/fastify";
 import { uploadToCloudinary } from "../services/cloudinary.service.js";
+import { sendNewMessagePush } from "../services/push.service.js";
 import { ChatService } from "../services/chat.service.js";
 import { broadcastToChat, chatClients } from "../utils/broadcast.js";
 
 const messageService = new MessageService();
+
+// Server-side cap for files sent over the WebSocket upload path.
+// Matches the limit used by the REST upload route; clients should cap lower.
+const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+
+/**
+ * Chat-list preview text for a created message: text is shown verbatim;
+ * media shows its caption or a short label (mirrors the /chats/all
+ * preview), never the raw upload URL.
+ */
+function chatListPreview(message: {
+  contentType?: string;
+  content: string;
+  caption?: string | null;
+}): string {
+  if (message.contentType === "text" || message.contentType === "system") {
+    return message.content;
+  }
+  if (message.caption?.trim()) return message.caption;
+  switch (message.contentType) {
+    case "image":
+      return "📷 Photo";
+    case "video":
+      return "🎬 Video";
+    case "file":
+      return "📎 File";
+    default:
+      return "📎 Attachment";
+  }
+}
+
+/** Raw media URL for chat-list previews (null for text/system). */
+function chatListMediaUrl(message: {
+  contentType?: string;
+  content: string;
+}): string | null {
+  if (message.contentType === "text" || message.contentType === "system") {
+    return null;
+  }
+  return message.content;
+}
 
 export type BroadcastMessage =
   | ChatMessageBroadcast
@@ -19,24 +61,34 @@ export type BroadcastMessage =
   | MessageDeleteBroadcast
   | SystemBroadcast
   | TypingBroadcast
-  | PresenceBroadcast;
+  | PresenceBroadcast
+  | DictionaryUpdateBroadcast;
+
+interface DictionaryUpdateBroadcast {
+  type: "dictionary-update";
+  chatId: string;
+  version: number;
+}
 
 interface ChatMessageBroadcast {
   type: "message";
   messageId: string;
+  pendingId?: string | undefined;
   content: string;
   contentType: "text" | "image" | "file" | "video" | "system";
   event?: "join" | "leave" | "kick" | "invite";
   author: {
     _id: string;
     username: string;
-    profileImageUrl?: string;
+    profileImageUrl?: string | undefined;
     userId: string;
   };
   createdAt: number;
   replyTo?: string | null;
   fileName?: string;
   mimeType?: string;
+  fileSize?: number;
+  isEdited?: boolean;
   caption?: string | null;
 }
 
@@ -53,9 +105,19 @@ interface MessageDeleteBroadcast {
 }
 
 interface SystemBroadcast {
-  type: "join" | "leave" | "system" | "first-start" | "kick" | "invite" | "room-update";
+  type:
+    | "join"
+    | "leave"
+    | "system"
+    | "first-start"
+    | "kick"
+    | "invite"
+    | "invited"
+    | "leave-chat"
+    | "room-update";
   text: string;
   createdAt?: number;
+  name?: string;
 }
 interface TypingBroadcast {
   type: "typing";
@@ -125,7 +187,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
     {
       websocket: true,
       preValidation: [
-        async (request, reply) => {
+        async (request) => {
           //console.log("WS preValidation hit");
           try {
             const token = request.query.token;
@@ -136,20 +198,21 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             //console.log("Verifying token...");
 
             // Verify token and extract userId
-            const response = await verifyToken(token, {
+            const response = (await verifyToken(token, {
               secretKey: process.env.CLERK_SECRET_KEY!,
-            });
+            })) as { sub?: string; userId?: string };
 
             //console.log("Token verified");
             //console.log("response from verifyToken", response);
 
             // Store userId in request for later use
-            // @ts-ignore - adding custom property
-            request.clerkUserId = response.sub || response.userId;
+            const clerkUserId = response.sub || response.userId;
 
-            if (!request.clerkUserId) {
+            if (!clerkUserId) {
               throw new Error("Invalid token: no userId found");
             }
+
+            request.clerkUserId = clerkUserId;
           } catch (err) {
             console.error("WS auth error:", err);
             throw fastify.httpErrors.unauthorized("Unauthorized");
@@ -162,7 +225,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
       const url = new URL(req.url, `http://${req.headers.host}`);
       const chatId = url.searchParams.get("chatId");
 
-      // @ts-ignore - accessing custom property set in preValidation
+      // Set in preValidation
       const clerkUserId = req.clerkUserId;
 
       //const clerkUserId = url.searchParams.get('clerkUserId');
@@ -181,16 +244,13 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
       const username = user.username || "Anonymous";
 
       const chatService = new ChatService();
-      const chat = await chatService.getChatById(chatId);
+      const chat = (await chatService.getChatById(chatId)) as any;
       if (
         chat?.access === "private" &&
-        !chat.participants.some((p) => p.user.equals(user._id))
+        !chat.participants.some((p: any) => p.user.userId === user.userId)
       ) {
         socket.close(1008, "Access denied to this chat");
       }
-      const participant = chat.participants.find(
-        (p) => p.user.userId === clerkUserId,
-      );
 
       if (!chatClients.has(chatId))
         // Join chat room
@@ -230,7 +290,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
 
       // ── Send message history (fully typed!) ──
       const { messages: history }: { messages: PopulatedMessage[] } =
-        await messageService.getMessages(chatId, 50);
+        await messageService.getMessages(chatId, 50, undefined, clerkUserId);
       //console.log(history);
       for (const msg of history) {
         socket.send(
@@ -250,17 +310,14 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             fileName: msg?.fileName,
             mimeType: msg?.mimeType,
             fileSize: msg?.fileSize,
-            replyTo: msg.replyTo ? msg.replyTo.toString() : null,
+            replyTo: msg.replyTo ? msg.replyTo._id : null,
             caption: msg.caption || null,
           } satisfies BroadcastMessage),
         );
       }
 
-      // Notify others about join
-      fastify.broadcastToChat(chatId, {
-        type: "join",
-        text: `${username} joined the chat`,
-      });
+      // The `system` "Welcome!" below marks history complete for this client;
+      // no per-connect "joined the chat" message is broadcast anymore.
 
       socket.send(JSON.stringify({ type: "system", text: "Welcome!" }));
 
@@ -278,8 +335,6 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
       socket.on("message", async (raw, isBinary) => {
         try {
           if (!isBinary) {
-            const text = raw.toString();
-            //let data: any;
             const data = JSON.parse(raw.toString()) as {
               type:
                 | "message"
@@ -291,9 +346,13 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
               content?: string;
               messageId?: string;
               newContent?: string;
+              pendingId?: string;
               contentType: "text" | "image" | "file";
               replyTo?: string;
               caption?: string;
+              name?: string;
+              size?: number;
+              mime?: string;
             };
 
             if (data.type === "file-start") {
@@ -306,6 +365,16 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
               ) {
                 socket.send(
                   JSON.stringify({ type: "error", text: "Bad file metadata" }),
+                );
+                return;
+              }
+
+              if (typeof data.size === "number" && data.size > MAX_FILE_SIZE) {
+                socket.send(
+                  JSON.stringify({
+                    type: "error",
+                    text: `File too large (max ${MAX_FILE_SIZE / 1024 / 1024} MB)`,
+                  }),
                 );
                 return;
               }
@@ -331,33 +400,47 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                 if (typeof data.content !== "string" || !data.content.trim())
                   return;
 
-                const createdMessage: PopulatedMessage =
-                  await messageService.createMessage({
+                const createdMessage = (await messageService.createMessage({
                     content: data.content!,
                     chatId: chatId!,
                     clerkUserId: clerkUserId!, // Use the authenticated user's ID
                     contentType: data.contentType!,
                     replyToMessageId: data.replyTo || null,
-                  });
+                  })) as any;
                 console.log(createdMessage);
 
                 const broadcastPayload: BroadcastMessage = {
                   type: "message",
                   messageId: createdMessage._id.toString(),
+                  pendingId: data.pendingId,
                   content: data.content,
 
                   author: {
                     _id: createdMessage.author._id.toString(),
                     username: createdMessage.author.username,
                     profileImageUrl: createdMessage.author.profileImageUrl,
-                    userId: createdMessage.author.userId,
+                    userId: createdMessage.author.userId ?? "unknown",
                   },
-                  replyTo: createdMessage.replyTo,
+                  replyTo: createdMessage.replyTo?._id ?? null,
                   createdAt: new Date(createdMessage.createdAt).getTime(),
                   contentType: createdMessage.contentType,
                 };
 
                 fastify.broadcastToChat(chatId, broadcastPayload);
+
+                // FCM push to the other participants (no-op until Firebase
+                // is configured). Content is already decrypted by the sender.
+                void sendNewMessagePush(
+                  {
+                    chatId,
+                    chatName: chat?.name || "Chat",
+                    senderClerkId: clerkUserId!,
+                    senderName: createdMessage.author.username,
+                    content: data.content!,
+                  },
+                  chat?.participants.map((p: any) => p.user.userId) ?? [],
+                );
+
                 //const chat = await chatService.getChatById(chatId);
                 if (chat) {
                   console.log("Broadcasting new-message notifications");
@@ -366,14 +449,15 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
 
                     const unreadCount = await chatService.getUnreadCountForUser(
                       chatId,
-                      participant.user._id.toString(),
+                      participant.user.userId,
                     );
                     fastify.broadcastToUser(userId, {
                       type: "new-message",
                       chatId,
                       lastMessage: {
-                        content: data.content!,
+                        content: chatListPreview(createdMessage),
                         contentType: createdMessage.contentType,
+                        mediaUrl: chatListMediaUrl(createdMessage),
                         author: {
                           _id: createdMessage.author._id.toString(),
                           username: createdMessage.author.username,
@@ -393,12 +477,11 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
               case "edit": {
                 if (!data.messageId || !data.newContent) return;
 
-                const editedMessage: PopulatedMessage =
-                  await messageService.editMessage({
+                const editedMessage = (await messageService.editMessage({
                     messageId: data.messageId,
                     newContent: data.newContent,
                     clerkUserId,
-                  });
+                  })) as any;
 
                 fastify.broadcastToChat(chatId, {
                   type: "edit",
@@ -455,6 +538,18 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             const chunk = Buffer.isBuffer(raw)
               ? raw
               : Buffer.from(raw as ArrayBuffer);
+
+            // Refuse to buffer more bytes than the client declared in file-start
+            if (pendingFile.receivedBytes + chunk.length > pendingFile.size) {
+              pendingFile = null;
+              socket.send(
+                JSON.stringify({
+                  type: "error",
+                  text: "Received more bytes than declared",
+                }),
+              );
+              return;
+            }
 
             pendingFile.chunks.push(chunk);
             pendingFile.receivedBytes += chunk.length;
@@ -528,6 +623,44 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                 }),
               );
               pendingFile = null;
+
+              // FCM push for media messages (no-op until Firebase is
+              // configured).
+              void sendNewMessagePush(
+                {
+                  chatId,
+                  chatName: chat?.name || "Chat",
+                  senderClerkId: clerkUserId,
+                  senderName: user.username!,
+                  content: chatListPreview(message),
+                },
+                chat?.participants.map((p: any) => p.user.userId) ?? [],
+              );
+
+              // Chat-list notification so every participant's list updates
+              // live (mirrors the text-message path; the media path was
+              // missing it, so image/file previews only appeared on refetch).
+              for (const participant of chat?.participants ?? []) {
+                const unreadCount = await chatService.getUnreadCountForUser(
+                  chatId,
+                  participant.user.userId,
+                );
+                fastify.broadcastToUser(participant.user.userId, {
+                  type: "new-message",
+                  chatId,
+                  lastMessage: {
+                    content: chatListPreview(message),
+                    contentType: message.contentType,
+                    mediaUrl: chatListMediaUrl(message),
+                    author: {
+                      _id: user._id.toString(),
+                      username: user.username!,
+                    },
+                    createdAt: new Date(message.createdAt).getTime(),
+                  },
+                  unreadCount,
+                });
+              }
             }
           }
         } catch (err: any) {
@@ -573,11 +706,6 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             }
           }
         }
-
-        fastify.broadcastToChat(chatId, {
-          type: "leave",
-          text: `${username} left the chat`,
-        });
       });
     },
   );
