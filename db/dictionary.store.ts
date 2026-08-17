@@ -1,35 +1,32 @@
-// Firestore-backed dictionary store — phase 6 of the MongoDB → Firestore
-// migration. The encrypted per-chat dictionary stays embedded in the chat
-// doc (same as the Mongo design), read/written by this store only.
+// CouchDB-backed dictionary store (migration from Firestore — see tasks.md).
+// The encrypted per-chat dictionary stays embedded in the chat doc
+// (`chat_chats/{chatId}.dictionary` + `.dictionaryWraps`), read/written by
+// this store only.
 //
 // All payloads are opaque (E2E): the server never decrypts. Size caps and
 // the strictly-increasing version rule mirror `services/dictionary.service.ts`.
+//
+// Atomicity: Firestore's transaction becomes a read-modify-write on the chat
+// doc with `_rev` + conflict retry — the version check and the write happen
+// in one PUT, so concurrent saves can't clobber each other.
 
-import { FieldValue } from "firebase-admin/firestore";
-import { firestore } from "./firestore.js";
-import { getChatById, isUserInChat } from "./chats.store.js";
-import { getUserByClerkId } from "./users.store.js";
+import { couch } from "./couch.js";
+import type {
+  DictionaryPayload,
+  DictionaryWrap,
+  StoredDictionary,
+} from "./schema.js";
+import { ChatDocSchema, MemberDocSchema, isNotFound, parseDoc } from "./schema.js";
+import { chatsStore } from "./chats.store.js";
+import { usersStore } from "./users.store.js";
+
+// Doc-shape types live in db/schema.ts (single source of truth) — re-export
+// the public ones so existing importers of this store keep working.
+export type { DictionaryPayload, DictionaryWrap } from "./schema.js";
 
 const MAX_DICTIONARY_BLOB = 64 * 1024; // ciphertext blob (base64)
 const MAX_WRAP_BLOB = 1024; // single wrapped key (base64)
 const MAX_WRAPS = 100; // members per chat
-
-export interface DictionaryWrapInput {
-  userId: string;
-  deviceKeyVersion: number;
-  encKey: string;
-  iv: string;
-  authTag: string;
-  wrapPub: string;
-}
-
-export interface DictionaryPayload {
-  ciphertext: string;
-  iv: string;
-  authTag: string;
-  version: number;
-  wraps: DictionaryWrapInput[];
-}
 
 export interface DictionaryContext {
   dictionary: {
@@ -37,7 +34,7 @@ export interface DictionaryContext {
     iv: string;
     authTag: string;
     version: number;
-    wraps: DictionaryWrapInput[];
+    wraps: DictionaryWrap[];
   } | null;
   participants: {
     userId: string;
@@ -48,9 +45,16 @@ export interface DictionaryContext {
   }[];
 }
 
-const chatDoc = (chatId: string) =>
-  firestore().collection("chats").doc(chatId);
-const members = (chatId: string) => chatDoc(chatId).collection("members");
+const CHATS = "chat_chats";
+const MEMBERS = "chat_members";
+
+const chats = () => couch().db.use(CHATS);
+const members = () => couch().db.use(MEMBERS);
+
+function isConflict(err: unknown): boolean {
+  const e = err as { statusCode?: number; error?: string };
+  return e?.statusCode === 409 || e?.error === "conflict";
+}
 
 function validatePayload(payload: DictionaryPayload): void {
   if (!payload || typeof payload.ciphertext !== "string") {
@@ -89,21 +93,28 @@ function validatePayload(payload: DictionaryPayload): void {
  * chat has none yet — lazy init happens client-side), plus participants
  * with their registered device keys so clients can wrap the chat key.
  */
-export async function getDictionary(
+export class DictionaryStore {
+  async getDictionary(
   chatId: string,
   clerkUserId: string,
 ): Promise<DictionaryContext> {
-  const chat = await getChatById(chatId);
+  const chat = await chatsStore.getChatById(chatId);
   if (!chat) throw new Error("Chat not found");
-  if (!isUserInChat(chat, clerkUserId)) {
+  if (!chatsStore.isUserInChat(chat, clerkUserId)) {
     throw new Error("You are not a member of this chat");
   }
 
-  const memberSnaps = await members(chatId).get();
+  // Members via `_all_docs` range scan on the `chatId:` doc-id prefix.
+  const memberRes = await members().list({
+    startkey: `${chatId}:`,
+    endkey: `${chatId}:\ufff0`,
+    include_docs: true,
+  });
   const participants: DictionaryContext["participants"] = [];
-  for (const s of memberSnaps.docs) {
-    const userId = s.id;
-    const user = await getUserByClerkId(userId);
+  for (const row of memberRes.rows) {
+    if (!row.doc) continue;
+    const userId = parseDoc(MemberDocSchema, row.doc, MEMBERS, row.id).userId;
+    const user = await usersStore.getUserByClerkId(userId);
     participants.push({
       userId,
       clerkId: userId,
@@ -113,25 +124,30 @@ export async function getDictionary(
     });
   }
 
-  const snap = await chatDoc(chatId).get();
-  const dict = snap.data()?.dictionary;
+  const chatDoc = await chats()
+    .get(chatId)
+    .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+  if (!chatDoc) return { dictionary: null, participants };
+  const d = parseDoc(ChatDocSchema, chatDoc, CHATS, chatId);
+  const dict = d.dictionary;
   if (!dict) return { dictionary: null, participants };
 
-  const wraps = (snap.data()?.dictionaryWraps ?? []) as DictionaryWrapInput[];
+  const wraps = ((d.dictionaryWraps ?? []) as DictionaryWrap[]).map((w) => ({
+    userId: w.userId,
+    deviceKeyVersion: w.deviceKeyVersion,
+    encKey: w.encKey,
+    iv: w.iv,
+    authTag: w.authTag,
+    wrapPub: w.wrapPub,
+  }));
+
   return {
     dictionary: {
       ciphertext: dict.ciphertext,
       iv: dict.iv,
       authTag: dict.authTag,
       version: dict.version,
-      wraps: wraps.map((w) => ({
-        userId: w.userId,
-        deviceKeyVersion: w.deviceKeyVersion,
-        encKey: w.encKey,
-        iv: w.iv,
-        authTag: w.authTag,
-        wrapPub: w.wrapPub,
-      })),
+      wraps,
     },
     participants,
   };
@@ -139,48 +155,66 @@ export async function getDictionary(
 
 /**
  * Stores a fully self-contained dictionary payload. Any member may save;
- * the version must strictly increase (checked atomically so concurrent
- * saves can't clobber each other).
+ * the version must strictly increase — checked inside the same RMW that
+ * writes the chat doc (version check + PUT with `_rev`), with conflict
+ * retry so concurrent saves can't clobber each other.
  */
-export async function saveDictionary(
+  async saveDictionary(
   chatId: string,
   clerkUserId: string,
   payload: DictionaryPayload,
 ): Promise<{ version: number }> {
   validatePayload(payload);
 
-  const chat = await getChatById(chatId);
+  const chat = await chatsStore.getChatById(chatId);
   if (!chat) throw new Error("Chat not found");
-  if (!isUserInChat(chat, clerkUserId)) {
+  if (!chatsStore.isUserInChat(chat, clerkUserId)) {
     throw new Error("You are not a member of this chat");
   }
 
-  await firestore().runTransaction(async (tx) => {
-    const ref = chatDoc(chatId);
-    const snap = await tx.get(ref);
-    if (!snap.exists) throw new Error("Chat not found");
-    const storedVersion = (snap.data()?.dictionary?.version as number) ?? 0;
+  const dictionary: StoredDictionary = {
+    ciphertext: payload.ciphertext,
+    iv: payload.iv,
+    authTag: payload.authTag,
+    version: payload.version,
+  };
+  const dictionaryWraps = payload.wraps.map((w) => ({
+    userId: w.userId,
+    deviceKeyVersion: w.deviceKeyVersion,
+    encKey: w.encKey,
+    iv: w.iv,
+    authTag: w.authTag,
+    wrapPub: w.wrapPub,
+  }));
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const chatDoc = await chats()
+      .get(chatId)
+      .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+    if (!chatDoc) throw new Error("Chat not found");
+    const r = parseDoc(ChatDocSchema, chatDoc, CHATS, chatId);
+    const storedVersion = r.dictionary?.version ?? 0;
     if (payload.version <= storedVersion) {
       throw new Error("dictionary.version must be newer than the stored one");
     }
-    tx.update(ref, {
-      dictionary: {
-        ciphertext: payload.ciphertext,
-        iv: payload.iv,
-        authTag: payload.authTag,
-        version: payload.version,
-      },
-      dictionaryWraps: payload.wraps.map((w) => ({
-        userId: w.userId,
-        deviceKeyVersion: w.deviceKeyVersion,
-        encKey: w.encKey,
-        iv: w.iv,
-        authTag: w.authTag,
-        wrapPub: w.wrapPub,
-      })),
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-  });
-
-  return { version: payload.version };
+    try {
+      await chats().insert(
+        {
+          ...r,
+          dictionary,
+          dictionaryWraps,
+          updatedAt: new Date().toISOString(),
+        } as Record<string, unknown>,
+        chatId,
+      );
+      return { version: payload.version };
+    } catch (err) {
+      if (!isConflict(err)) throw err;
+      // Concurrent save won — re-read and re-check the version.
+    }
+  }
+  throw new Error(`Could not save dictionary for chat ${chatId}: too many conflicts`);
+  }
 }
+
+export const dictionaryStore = new DictionaryStore();

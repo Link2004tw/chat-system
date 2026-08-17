@@ -32,7 +32,7 @@ export default async function dmRoutes(app: FastifyInstance) {
       throw app.httpErrors.forbidden("You must be friends to start a DM");
     }
 
-    // Firestore DMs use the sorted Clerk-ID pair as the doc id, so a
+    // CouchDB DMs use the sorted Clerk-ID pair as the doc id, so a
     // get-or-create is atomic. Check existence to report `isNew`.
     const dmKey = [clerkUserId, userId].sort().join("_");
     const existing = await request.server.chatService.getChatById(dmKey);

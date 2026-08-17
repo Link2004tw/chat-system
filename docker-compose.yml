@@ -1,0 +1,23 @@
+# Optional — reproducible local CouchDB for the Firestore → CouchDB
+# migration (backend/tasks.md). The running dev container was started
+# manually; this file exists so the same setup can be recreated anywhere.
+#
+#   docker compose up -d
+#
+# Admin credentials default to admin/yourpassword to match COUCHDB_URL in
+# backend/.env; override via environment variables.
+services:
+  couchdb:
+    image: couchdb:3
+    container_name: chat-couchdb
+    ports:
+      - "5984:5984"
+    environment:
+      COUCHDB_USER: ${COUCHDB_USER:-admin}
+      COUCHDB_PASSWORD: ${COUCHDB_PASSWORD:-yourpassword}
+    volumes:
+      - chat-couchdb:/opt/couchdb/data
+    restart: unless-stopped
+
+volumes:
+  chat-couchdb:

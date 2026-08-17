@@ -1,11 +1,10 @@
-// Firestore-backed dictionary service — cutover (phase 7). Thin delegate
+// CouchDB-backed dictionary service — cutover (phase 7). Thin delegate
 // over `db/dictionary.store.ts`. The class API is unchanged.
 
-import {
-  getDictionary as storeGetDictionary,
-  saveDictionary as storeSaveDictionary,
-  type DictionaryContext,
-  type DictionaryPayload,
+import { dictionaryStore } from "../db/dictionary.store.js";
+import type {
+  DictionaryContext,
+  DictionaryPayload,
 } from "../db/dictionary.store.js";
 
 export { type DictionaryContext, type DictionaryPayload };
@@ -24,7 +23,7 @@ export class DictionaryService {
     chatId: string,
     clerkUserId: string,
   ): Promise<DictionaryContext> {
-    return storeGetDictionary(chatId, clerkUserId);
+    return dictionaryStore.getDictionary(chatId, clerkUserId);
   }
 
   /**
@@ -38,6 +37,6 @@ export class DictionaryService {
     clerkUserId: string,
     payload: DictionaryPayload,
   ): Promise<{ version: number }> {
-    return storeSaveDictionary(chatId, clerkUserId, payload);
+    return dictionaryStore.saveDictionary(chatId, clerkUserId, payload);
   }
 }

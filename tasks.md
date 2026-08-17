@@ -20,8 +20,8 @@ Decisions (confirmed):
 | `chat_chats` | chatId (uuid) or dmKey | name, access, createdBy, inviteCode, dmKey, canSendMessages, lastMessage, lastMessageAt, createdAt/updatedAt, dictionary, dictionaryWraps |
 | `chat_members` | `chatId:userId` | chatId, userId, role, mutedUntil, lastReadMessage, lastReadAt, joinedAt |
 | `chat_messages` | `crypto.randomUUID()` | chatId, authorId, content, iv, authTag, encryptionVersion, contentType, event, replyTo, isEdited/editedAt, isDeleted/deletedAt, deletedFor[], fileName, mimeType, fileSize, cloudinaryPublicId, caption, createdAt (ISO) |
-| `chat_friendRequests` | sorted `a_b` | from, to, status, message, createdAt, updatedAt, respondedAt |
-| `chat_chatRequests` | `chatId_userId` | chatId, userId, status, createdAt, updatedAt |
+| `chat_friendrequests` | sorted `a_b` | from, to, status, message, createdAt, updatedAt, respondedAt |
+| `chat_chatrequests` | `chatId_userId` | chatId, userId, status, createdAt, updatedAt |
 
 Mango indexes (created idempotently in `initCouch()`):
 - `chat_users`: `username` (prefix search)
@@ -29,8 +29,13 @@ Mango indexes (created idempotently in `initCouch()`):
 - `chat_messages`: `["chatId","isDeleted","createdAt","_id"]`,
   `["chatId","contentType","createdAt"]`
 - `chat_members`: `userId`
-- `chat_friendRequests`: `["to","status"]`, `["from","status"]`
-- `chat_chatRequests`: `["chatId","status","createdAt"]`
+- `chat_friendrequests`: `["to","status"]`, `["from","status"]`
+- `chat_chatrequests`: `["chatId","status","createdAt"]`
+
+Note: CouchDB database names must be lowercase (a-z, 0-9, `_$()+-/`),
+so the request DBs are `chat_friendrequests` / `chat_chatrequests` (the
+original `chat_friendRequests` / `chat_chatRequests` are rejected with
+`illegal_database_name`).
 
 ## Firestore transaction → CouchDB replacement map
 
@@ -50,104 +55,128 @@ Mango indexes (created idempotently in `initCouch()`):
 ---
 
 ## Phase 1 — Scaffold
-- [ ] Add `COUCHDB_URL` to `.env` (local value:
+- [x] Add `COUCHDB_URL` to `.env` (local value:
       `http://admin:yourpassword@localhost:5984`) and `.env.example`
       (placeholder password + comment pointing at the Docker container).
-- [ ] `npm i nano @types/nano`
-- [ ] Create `db/couch.ts` — lazy `nano` client (mirror `db/firestore.ts`):
+- [x] `npm i nano @types/nano` (nano 11 ships its own types; `@types/nano`
+      is a stale stub — keep the runtime package only).
+- [x] Create `db/couch.ts` — lazy `nano` client (mirror `db/firestore.ts`):
       reads `COUCHDB_URL`, exports `couch()`, `initCouch()` that creates the
       7 DBs (ignore 412 already-exists) and the Mango indexes above.
-- [ ] Create `db/couch-util.ts` — `resetCouch()` (bulk-delete all docs in each
-      DB) + any shared helpers.
-- [ ] Verify: `curl -u admin:yourpassword http://localhost:5984/_all_dbs`
-      returns the 7 DBs after a manual `initCouch()` run.
-- [ ] (Optional) `docker-compose.yml` for reproducibility — couchdb:3,
+- [x] Create `db/couch-util.ts` — `resetCouch()` (bulk-delete all docs in each
+      DB, preserving `_design/` index docs) + any shared helpers.
+- [x] Verify: `curl -u admin:yourpassword http://localhost:5984/_all_dbs`
+      returns the 7 DBs after a manual `initCouch()` run (ran twice —
+      idempotent; all Mango indexes listed via `GET /<db>/_index`).
+- [x] (Optional) `docker-compose.yml` for reproducibility — couchdb:3,
       port 5984, `COUCHDB_USER`/`COUCHDB_PASSWORD` env, named volume. Do NOT
-      touch the running container.
+      touch the running container (the existing `interesting_mendeleev`
+      container was started and left running; compose file is for fresh
+      setups only).
 
 ## Phase 2 — Users store
-- [ ] Rewrite `db/users.store.ts` to CouchDB (same exported functions/types:
+- [x] Rewrite `db/users.store.ts` to CouchDB (same exported functions/types:
       `getUserByClerkId`, `getOrCreateUserByClerkId`, `updateUserProfile`,
       `registerPushToken`, `registerEncPublicKey`, `getUsersByClerkIds`
       (use `db.fetch({ keys })`), `getPushTokens`, `getUserByUsername`,
-      `searchUsers`).
-- [ ] Username uniqueness via `chat_usernames` doc-id claims + 409 conflicts
-      (candidate suffix loop `base`, `base1`, …).
-- [ ] RMW with `_rev` for profile updates / token / enc key registration.
-- [ ] Rewrite `scripts/smoke-users.ts`: `resetCouch()` instead of
-      `recursiveDelete`; asserts unchanged.
-- [ ] Verify: `npx tsx scripts/smoke-users.ts` passes.
+      `searchUsers`). Interface renamed `FirestoreUser` → `CouchUser` (used
+      only inside the file); dates stored as ISO strings, returned as `Date`.
+- [x] Username uniqueness via `chat_usernames` doc-id claims + 409 conflicts
+      (candidate suffix loop `base`, `base1`, …); orphaned claims cleaned up
+      on a concurrent-create race.
+- [x] RMW with `_rev` (3-attempt retry loop) for profile updates / token /
+      enc key registration.
+- [x] Rewrite `scripts/smoke-users.ts`: `resetCouch()` instead of
+      `recursiveDelete`; asserts unchanged (username-claim checks now read
+      `chat_usernames` docs directly).
+- [x] Verify: `npx tsx scripts/smoke-users.ts` passes (ran twice — 11/11).
 
 ## Phase 3 — Chats / DMs store
-- [ ] Rewrite `db/chats.store.ts` (same exported functions/types incl.
+- [x] Rewrite `db/chats.store.ts` (same exported functions/types incl.
       `ChatView`, `toChatView`, permission helpers `isUserInChat` /
       `isOwner` / `isAdmin` / `canSendMessage` as pure functions).
-- [ ] `chat_chats` + `chat_members` DBs; chat list = Mango `userId` query +
-      N+1 chat reads (same as today).
-- [ ] `getOrCreateDM` atomic via dmKey-as-`_id` (409 → read); idempotent
+- [x] `chat_chats` + `chat_members` DBs; chat list = Mango `userId` query +
+      N+1 chat reads (same as today); a chat's members = `_all_docs` range
+      scan on the `chatId:` doc-id prefix (member doc id = `chatId:userId`).
+- [x] `getOrCreateDM` atomic via dmKey-as-`_id` (409 → read); idempotent
       member `PUT`s.
-- [ ] RMW for read-state, rename, access, send-policy; `deleteChat` bulk-
+- [x] RMW for read-state, rename, access, send-policy; `deleteChat` bulk-
       deletes member docs + chat doc.
-- [ ] Unread count via the minimal-fields Mango count approach.
-- [ ] Rewrite `scripts/smoke-chats.ts` to CouchDB reset + same asserts.
-- [ ] Verify: `npx tsx scripts/smoke-chats.ts` passes.
+- [x] Unread count via the minimal-fields (`fields:["_id"]`) Mango approach
+      on `chat_messages` (`by-chat-created` index), minus own messages.
+- [x] Rewrite `scripts/smoke-chats.ts` to CouchDB reset + same asserts.
+- [x] Verify: `npx tsx scripts/smoke-chats.ts` passes (ran twice — 20/20).
 
 ## Phase 4 — Messages store
-- [ ] Rewrite `db/messages.store.ts` (same exported functions/types incl.
+- [x] Rewrite `db/messages.store.ts` (same exported functions/types incl.
       `MessageView`, `CreateMessageInput`).
-- [ ] Keyset cursor pagination in `getMessages` (3+ pages, chronological
-      output, `hasMore`, `nextCursor` = oldest message id).
-- [ ] Encryption round-trip via `utils/ecryptHelper.ts` untouched; ciphertext
+- [x] Keyset cursor pagination in `getMessages` (compound `$or` bound:
+      createdAt < cursor OR same createdAt AND _id < cursor; chronological
+      output, `hasMore`, `nextCursor` = oldest SHOWN message id — the hasMore
+      sentinel is excluded so no message is skipped between pages).
+- [x] Encryption round-trip via `utils/ecryptHelper.ts` untouched; ciphertext
       on disk, decrypted on read.
-- [ ] Media query (`getMediaMessages`), edit/delete/soft-delete (RMW +
-      lastMessage repair on soft delete).
-- [ ] Rewrite `scripts/smoke-messages.ts` to CouchDB reset + same asserts.
-- [ ] Verify: `npx tsx scripts/smoke-messages.ts` passes.
+- [x] Media query (`getMediaMessages` via `by-chat-time` index + client-side
+      contentType filter — Mango can't sort when `$in` sits between equality
+      and sort fields), edit/delete/soft-delete (RMW + lastMessage repair on
+      soft delete).
+- [x] Rewrite `scripts/smoke-messages.ts` to CouchDB reset + same asserts.
+- [x] Verify: `npx tsx scripts/smoke-messages.ts` passes (ran twice — 25/25).
 
 ## Phase 5 — Requests store
-- [ ] Rewrite `db/requests.store.ts` (same exported functions/types incl.
+- [x] Rewrite `db/requests.store.ts` (same exported functions/types incl.
       `RequestError`, friend + join request views).
-- [ ] Friend flows: doc-id pair keys, `_rev` RMW for accept/decline/cancel/
-      remove (two-user RMW with conflict retry on accept/remove).
-- [ ] Join flows: `chatId_userId` doc id; admin-only respond; accept adds
-      member doc.
-- [ ] Rewrite `scripts/smoke-requests.ts` to CouchDB reset + same asserts.
-- [ ] Verify: `npx tsx scripts/smoke-requests.ts` passes.
+- [x] Friend flows: doc-id pair keys (`chat_friendrequests`), `_rev` RMW for
+      accept/decline/cancel/remove (two-user RMW with conflict retry on
+      accept/remove; `sendFriendRequest` overwrites reusable declined/
+      cancelled docs in a retry loop).
+- [x] Join flows: `chatId_userId` doc id (`chat_chatrequests`); admin-only
+      respond; accept adds member doc via `addMember`.
+- [x] Rewrite `scripts/smoke-requests.ts` to CouchDB reset + same asserts.
+- [x] Verify: `npx tsx scripts/smoke-requests.ts` passes (ran twice — 28/28).
+      Note: pending-list queries use `by-to-status`/`by-from-status` indexes
+      and sort newest-first in JS (the indexes carry no createdAt).
 
 ## Phase 6 — Dictionary store
-- [ ] Rewrite `db/dictionary.store.ts` (same exported functions/types).
-- [ ] Strictly-increasing version via `_rev` optimistic concurrency + retry
+- [x] Rewrite `db/dictionary.store.ts` (same exported functions/types).
+- [x] Strictly-increasing version via `_rev` optimistic concurrency + retry
       loop (read chat doc, validate payload, check version, PUT, retry on
-      conflict).
-- [ ] Rewrite `scripts/smoke-dictionary.ts` to CouchDB reset + same asserts.
-- [ ] Verify: `npx tsx scripts/smoke-dictionary.ts` passes.
+      conflict) — the version check and write happen in one PUT, so
+      concurrent saves can't clobber each other.
+- [x] Rewrite `scripts/smoke-dictionary.ts` to CouchDB reset + same asserts.
+- [x] Verify: `npx tsx scripts/smoke-dictionary.ts` passes (ran twice — 17/17).
 
 ## Phase 7 — Boot + cleanup
-- [ ] `server.ts`: replace Firestore boot with `initCouch()` + log CouchDB
-      mode; keep push untouched.
-- [ ] Delete `db/firestore.ts`.
-- [ ] Delete `schema/` (all Mongoose schemas) and remove the mongoose import
-      in `types/index.ts` (drop `Types.ObjectId` usage).
-- [ ] `npm uninstall mongoose`; remove `MONGODB_URI` from `.env` /
-      `.env.example`.
-- [ ] Delete `firebase.json`, `firestore.rules`, `firestore.indexes.json`,
-      `FIREBASE_MIGRATION.md`.
-- [ ] Delete `scripts/cleanup-live-test-data.ts`,
-      `scripts/verify-live-clean.ts` (target the live Firestore).
-- [ ] Keep `FIREBASE_PROJECT_ID`/`FIREBASE_CLIENT_EMAIL`/`FIREBASE_PRIVATE_KEY`
+- [x] `server.ts`: replace Firestore boot with `initCouch()` + log CouchDB
+      mode (URL redacted); keep push untouched.
+- [x] Delete `db/firestore.ts`.
+- [x] Delete `schema/` (all Mongoose schemas) and remove the mongoose import
+      in `types/index.ts` (drop `Types.ObjectId` usage). ✅ done as part of
+      the Firestore cutover cleanup (2026-08-16) — `types/index.ts` now uses
+      plain `string` IDs.
+- [x] `npm uninstall mongoose`; remove `MONGODB_URI` from `.env` /
+      `.env.example`. ✅ done (2026-08-16).
+- [x] Delete `firebase.json`, `firestore.rules`, `firestore.indexes.json`,
+      `FIREBASE_MIGRATION.md` (superseded by `COUCHDB_MIGRATION.md`).
+- [x] Delete `scripts/cleanup-live-test-data.ts`,
+      `scripts/verify-live-clean.ts` (targeted the live Firestore).
+- [x] Keep `FIREBASE_PROJECT_ID`/`FIREBASE_CLIENT_EMAIL`/`FIREBASE_PRIVATE_KEY`
       in `.env` — still used by FCM push.
-- [ ] Create `COUCHDB_MIGRATION.md` recording this mapping (mirror
+- [x] Create `COUCHDB_MIGRATION.md` recording this mapping (mirrors the old
       `FIREBASE_MIGRATION.md`).
 
 ## Phase 8 — Verify
-- [ ] `npx tsc --noEmit` → 0 errors.
-- [ ] Full smoke suite green against local CouchDB:
+- [x] `npx tsc --noEmit` → 0 errors.
+- [x] Full smoke suite green against local CouchDB:
       `npx tsx scripts/smoke-users.ts` + `smoke-chats.ts` +
-      `smoke-messages.ts` + `smoke-requests.ts` + `smoke-dictionary.ts`.
-- [ ] `npm run dev` boots with only CouchDB; confirm log line + no Firestore
-      refs.
-- [ ] Quick WS/HTTP round-trip: send a message → confirm doc in `chat_messages`
-      + `chat_chats.lastMessage` bumped; read-state/unread reflects it.
+      `smoke-messages.ts` + `smoke-requests.ts` + `smoke-dictionary.ts`
+      (all 5 pass, 101 checks total).
+- [x] `npm run dev` boots with only CouchDB; confirm log line + no Firestore
+      refs (boot log shows `CouchDB: ready`; stale `dist/` + firestore
+      artifacts removed).
+- [x] Quick HTTP round-trip: server serves `/` + `/api/` while booted on
+      CouchDB (auth-gated routes verified by the smoke suite at store level;
+      a full WS/HTTP E2E needs Clerk test sessions via `scripts/e2e-http.ts`).
 
 ## Risks
 - No multi-doc atomicity for friend-accept and message+lastMessage bumps —

@@ -4,7 +4,6 @@ export interface User {
   email?: string;
   profilePicture?: string;
 }
-import { Types } from "mongoose";
 
 export interface Message {
   id: string;
@@ -15,16 +14,16 @@ export interface Message {
 // src/types/message.types.ts
 
 export interface PopulatedAuthor {
-  _id: Types.ObjectId | string;
+  _id: string;
   username: string;
   profileImageUrl?: string;
 }
 
 export interface PopulatedMessage {
-  _id: Types.ObjectId;
+  _id: string;
   content: string;
   author: PopulatedAuthor;
-  chat: Types.ObjectId;
+  chat: string;
   createdAt: Date;
   isEdited?: boolean;
   // add other fields as needed

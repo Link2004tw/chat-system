@@ -1,6 +1,5 @@
-// Firebase service-account built from discrete env vars. FCM push
-// (`services/push.service.ts`) and the Firestore client (`db/firestore.ts`)
-// both consume this.
+// Firebase service-account built from discrete env vars. Only FCM push
+// (`services/push.service.ts`) consumes this since the CouchDB cutover.
 //
 // Required:
 //   FIREBASE_PROJECT_ID

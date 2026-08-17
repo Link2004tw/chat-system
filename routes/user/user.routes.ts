@@ -1,15 +1,10 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import friendRoutes from "./friends.route.js";
 import { clerkClient, getAuth } from "@clerk/fastify";
-import { getSharedRoomCount } from "../../db/chats.store.js";
-import { getFriendRequestBetween } from "../../db/requests.store.js";
-import {
-  getUserByClerkId,
-  registerEncPublicKey,
-  registerPushToken,
-  searchUsers,
-  updateUserProfile,
-} from "../../db/users.store.js";
+import { chatsStore } from "../../db/chats.store.js";
+import { requestsStore } from "../../db/requests.store.js";
+import { usersStore } from "../../db/users.store.js";
+import { getOrCreateUserById } from "../../services/user.service.js";
 
 type AuthenticatedRequest = FastifyRequest & {
   userId: string; // we'll get it from clerk in preHandler
@@ -42,12 +37,12 @@ export default async function userRoutes(app: FastifyInstance) {
 
         const searchTerm = q.trim();
 
-        // Search by username prefix (case-insensitive; Firestore has no
+        // Search by username prefix (case-insensitive; CouchDB has no
         // substring search — the documented downgrade vs Mongo's regex).
-        const found = await searchUsers(searchTerm, Number(limit) || 5);
-        const me = await getUserByClerkId((request as any).userId);
+        const found = await usersStore.searchUsers(searchTerm, Number(limit) || 5);
+        let me = await usersStore.getUserByClerkId((request as any).userId);
         if (!me) {
-          return reply.code(404).send({ error: "User not found" });
+          me = await getOrCreateUserById((request as any).userId);
         }
 
         const users: any[] = [];
@@ -58,7 +53,7 @@ export default async function userRoutes(app: FastifyInstance) {
           if (weAreFriends) {
             result.friendRequestStatus = "friends";
           } else {
-            const between = await getFriendRequestBetween(
+            const between = await requestsStore.getFriendRequestBetween(
               me.userId,
               user.userId,
             );
@@ -107,11 +102,11 @@ export default async function userRoutes(app: FastifyInstance) {
           return reply.code(400).send({ error: "token is required" });
         }
         const userId = (request as AuthenticatedRequest).userId;
-        const me = await getUserByClerkId(userId);
+        let me = await usersStore.getUserByClerkId(userId);
         if (!me) {
-          return reply.code(404).send({ error: "User not found" });
+          me = await getOrCreateUserById(userId);
         }
-        await registerPushToken(userId, token);
+        await usersStore.registerPushToken(userId, token);
         return { success: true };
       } catch (err) {
         request.log.error(err);
@@ -139,11 +134,11 @@ export default async function userRoutes(app: FastifyInstance) {
           return reply.code(400).send({ error: "encPublicKey too large" });
         }
         const userId = (request as AuthenticatedRequest).userId;
-        const me = await getUserByClerkId(userId);
+        let me = await usersStore.getUserByClerkId(userId);
         if (!me) {
-          return reply.code(404).send({ error: "User not found" });
+          me = await getOrCreateUserById(userId);
         }
-        const version = await registerEncPublicKey(userId, encPublicKey);
+        const version = await usersStore.registerEncPublicKey(userId, encPublicKey);
         return {
           success: true,
           version,
@@ -165,9 +160,9 @@ export default async function userRoutes(app: FastifyInstance) {
     async (request, reply) => {
       try {
         const userId = (request as AuthenticatedRequest).userId;
-        const me = await getUserByClerkId(userId);
+        let me = await usersStore.getUserByClerkId(userId);
         if (!me) {
-          return reply.code(404).send({ error: "User not found" });
+          me = await getOrCreateUserById(userId);
         }
         return {
           encPublicKey: me.encPublicKey || "",
@@ -181,15 +176,16 @@ export default async function userRoutes(app: FastifyInstance) {
   );
 
   // PATCH /user/profile — update the caller's own profile.
-  // A username change claims the new name in Firestore (uniqueness enforced
+  // A username change claims the new name in CouchDB (uniqueness enforced
   // there) and is mirrored to Clerk so future JWTs carry it. Display name
-  // (firstName) lives in Clerk only (Firestore has no such field).
+  // (firstName) lives in Clerk only (CouchDB has no such field).
   app.patch(
     "/profile",
     { preHandler: requireAuthAndAttachUser },
     async (request, reply) => {
       try {
         const userId = (request as AuthenticatedRequest).userId;
+        await getOrCreateUserById(userId);
         const body = (request.body ?? {}) as {
           username?: string;
           firstName?: string;
@@ -204,7 +200,7 @@ export default async function userRoutes(app: FastifyInstance) {
         if (body.username !== undefined) {
           const username = body.username.trim();
           // Match Clerk's own rule (lowercase letters/numbers/underscores)
-          // so the Firestore claim and the Clerk user never diverge.
+          // so the CouchDB claim and the Clerk user never diverge.
           if (!/^[a-z0-9_]{3,30}$/.test(username)) {
             return reply.code(400).send({
               error:
@@ -228,7 +224,7 @@ export default async function userRoutes(app: FastifyInstance) {
 
         if (storeUpdates.username || storeUpdates.profileImageUrl !== undefined) {
           try {
-            await updateUserProfile(userId, storeUpdates);
+            await usersStore.updateUserProfile(userId, storeUpdates);
           } catch (err) {
             if (err instanceof Error && err.name === "UsernameTaken") {
               return reply.code(409).send({ error: err.message });
@@ -241,13 +237,13 @@ export default async function userRoutes(app: FastifyInstance) {
           try {
             await clerkClient.users.updateUser(userId, updates);
           } catch (err) {
-            // Clerk sync is best-effort; the Firestore claim is authoritative
+            // Clerk sync is best-effort; the CouchDB claim is authoritative
             // for the chat app.
             request.log.error(err);
           }
         }
 
-        const me = await getUserByClerkId(userId);
+        const me = await usersStore.getUserByClerkId(userId);
         if (!me) {
           return reply.code(404).send({ error: "User not found" });
         }
@@ -272,13 +268,12 @@ export default async function userRoutes(app: FastifyInstance) {
         const userId = (req as AuthenticatedRequest).userId;
         const targetClerkId = (req.params as { clerkId: string }).clerkId;
 
-        const me = await getUserByClerkId(userId);
+        let me = await usersStore.getUserByClerkId(userId);
         if (!me) {
-          console.log("User not found for clerkId:", userId);
-          return reply.code(404).send({ error: "User not found" });
+          me = await getOrCreateUserById(userId);
         }
 
-        const targetUser = await getUserByClerkId(targetClerkId);
+        const targetUser = await usersStore.getUserByClerkId(targetClerkId);
         if (!targetUser) {
           console.log("User not found for clerkId:", targetClerkId);
           return reply.code(404).send({ error: "User not found" });
@@ -297,7 +292,7 @@ export default async function userRoutes(app: FastifyInstance) {
           const dm = await chatService.getOrCreateDM(me.userId, targetClerkId);
           dmId = dm._id;
         } else {
-          const between = await getFriendRequestBetween(
+          const between = await requestsStore.getFriendRequestBetween(
             me.userId,
             targetClerkId,
           );
@@ -311,7 +306,7 @@ export default async function userRoutes(app: FastifyInstance) {
             }
           }
         }
-        const sharedRoomsCount = await getSharedRoomCount(
+        const sharedRoomsCount = await chatsStore.getSharedRoomCount(
           me.userId,
           targetClerkId,
         );

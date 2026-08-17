@@ -1,15 +1,17 @@
-// End-to-end HTTP smoke test for the phase-7 Firestore cutover.
+// End-to-end HTTP smoke test for the phase-7 CouchDB cutover.
 //
 // Prereqs:
-//  - Backend running on http://localhost:3001 (against the Firestore emulator)
+//  - Backend running on http://localhost:3001 (against the local CouchDB)
 //  - CLERK_SECRET_KEY in .env with the cutover.alice/bob test users + sessions
 //
 // Minting: Clerk BAPI session tokens are short-lived (~60s), so this script
 // mints a fresh token per user right before use.
 //
-// Run: FIRESTORE_EMULATOR_HOST=localhost:8080 npx tsx scripts/e2e-http.ts
+// Run: npx tsx scripts/e2e-http.ts
 
 import "dotenv/config";
+import { resetCouch } from "../db/couch-util.js";
+import { usersStore } from "../db/users.store.js";
 
 const BASE = process.env.E2E_BASE ?? "http://localhost:3001";
 const CLERK_API = "https://api.clerk.com/v1";
@@ -80,8 +82,31 @@ async function main() {
     process.exit(2);
   }
 
-  const alice = await mintToken(ALICE_SESSION);
-  const bob = await mintToken(BOB_SESSION);
+  // Wipe the shared dev DB so the test is repeatable, then pre-create the
+  // two test users with their intended usernames. (Created lazily via
+  // /auth/me they'd get generic names — this Clerk instance's session
+  // tokens carry no `username` claim — which would break the search check.)
+  await resetCouch();
+  await usersStore.getOrCreateUserByClerkId("user_3HrnkA0aDzWpkr1Uc8nSwJKIhxD", {
+    username: "cutover_alice",
+    email: "cutover.alice@example.com",
+  });
+  await usersStore.getOrCreateUserByClerkId("user_3HroTPVIlZKPFtbx7QA8Iq6QtUb", {
+    username: "cutover_bob",
+    email: "cutover.bob@example.com",
+  });
+
+  // Clerk session tokens are short-lived (~60s). Over slow links (e.g. a
+  // remote CouchDB via ngrok) the run takes minutes, so refresh before the
+  // later sections instead of relying on the initial pair.
+  let alice = await mintToken(ALICE_SESSION);
+  let bob = await mintToken(BOB_SESSION);
+  const refreshTokens = async () => {
+    [alice, bob] = await Promise.all([
+      mintToken(ALICE_SESSION),
+      mintToken(BOB_SESSION),
+    ]);
+  };
   console.log("tokens minted");
 
   // ── 1. Auth + user sync ──────────────────────────────────────────────
@@ -89,6 +114,11 @@ async function main() {
   const me = await api("GET", "/api/auth/me", alice);
   check("alice /auth/me 200", me.status === 200, me);
   check("alice /auth/me has id", !!me.data?.id, me.data);
+
+  // Users are created lazily on their first authenticated call — give bob
+  // his too, so the search below (and the later friend flow) sees him.
+  const meBob = await api("GET", "/api/auth/me", bob);
+  check("bob /auth/me 200", meBob.status === 200, meBob);
 
   const search = await api("GET", "/api/user/search?q=cutover&limit=10", alice);
   check("user search 200", search.status === 200, search);
@@ -191,7 +221,10 @@ async function main() {
   );
 
   // ── 4. Messages over REST ────────────────────────────────────────────
+  // NOTE: sending requires membership (any chat), so bob's send/delete is
+  // exercised in [5b] after he's accepted into the group.
   console.log("\n[4] messages (REST)");
+  await refreshTokens();
   const msg1 = await api(
     "POST",
     `/api/chats/${groupId}/messages`,
@@ -201,14 +234,6 @@ async function main() {
   check("send message 201", msg1.status === 201, msg1);
   check("message id present", !!msg1.data?._id, msg1.data);
 
-  const msg2 = await api(
-    "POST",
-    `/api/chats/${groupId}/messages`,
-    bob,
-    { content: "hello from bob" },
-  );
-  check("bob sends message", msg2.status === 201, msg2);
-
   const hist = await api(
     "GET",
     `/api/chats/${groupId}/messages?limit=50`,
@@ -216,17 +241,11 @@ async function main() {
   );
   check("history 200", hist.status === 200, hist.data);
   check(
-    "history has 2 messages",
-    Array.isArray(hist.data?.messages) && hist.data.messages.length === 2,
-    hist.data,
-  );
-  check(
     "history returns room name + canSendMessages",
     hist.data?.name === "E2E Cutover Room" && !!hist.data?.canSendMessages,
     hist.data,
   );
 
-  // edit + delete
   const edit = await api(
     "PATCH",
     `/api/chats/${groupId}/messages/${msg1.data._id}`,
@@ -236,15 +255,9 @@ async function main() {
   check("edit message 200", edit.status === 200, edit);
   check("edit flags isEdited", edit.data?.isEdited === true, edit.data);
 
-  const del = await api(
-    "DELETE",
-    `/api/chats/${groupId}/messages/${msg2.data._id}`,
-    bob,
-  );
-  check("delete message 200", del.status === 200, del);
-
   // ── 5. Join + search + protected flow ────────────────────────────────
   console.log("\n[5] join/search/protected");
+  await refreshTokens();
   const searchChats = await api("GET", "/api/chats/search?q=E2E", bob);
   check("chats/search 200", searchChats.status === 200, searchChats.data);
   check(
@@ -293,8 +306,40 @@ async function main() {
   check("chat info 200", info.status === 200, info.data);
   check("info myRelation member", info.data?.myRelation === "member", info.data);
 
+  // ── 5b. Member sends + deletes (bob is now in the group) ─────────────
+  console.log("\n[5b] member message + delete");
+  const msg2 = await api(
+    "POST",
+    `/api/chats/${groupId}/messages`,
+    bob,
+    { content: "hello from bob" },
+  );
+  check("bob sends message", msg2.status === 201, msg2);
+
+  const hist2 = await api(
+    "GET",
+    `/api/chats/${groupId}/messages?limit=50`,
+    alice,
+  );
+  const histContents = (hist2.data?.messages ?? []).map((m: any) => m.content);
+  check(
+    "history has both messages (system messages may also be present)",
+    Array.isArray(hist2.data?.messages) &&
+      histContents.includes("hello from alice (edited)") &&
+      histContents.includes("hello from bob"),
+    hist2.data,
+  );
+
+  const del = await api(
+    "DELETE",
+    `/api/chats/${groupId}/messages/${msg2.data._id}`,
+    bob,
+  );
+  check("delete message 200", del.status === 200, del);
+
   // ── 6. Dictionary + push token + public key ──────────────────────────
   console.log("\n[6] dictionary + push + public-key");
+  await refreshTokens();
   const pubKey = await api(
     "POST",
     "/api/user/public-key",
@@ -339,6 +384,7 @@ async function main() {
 
   // ── 7. Unread / mark-read via WS-adjacent REST paths ─────────────────
   console.log("\n[7] media + leave");
+  await refreshTokens();
   const media = await api("GET", `/api/chats/${groupId}/media`, alice);
   check("media query 200", media.status === 200, media.data);
 

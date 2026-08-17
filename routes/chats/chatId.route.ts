@@ -2,14 +2,9 @@ import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
 import { MessageService } from "../../services/message.service.js";
 import { DictionaryService } from "../../services/dictionary.service.js";
-import { getUserByClerkId, getUserByUsername } from "../../db/users.store.js";
+import { usersStore } from "../../db/users.store.js";
 import messagesRoutes from "../messages/messages.route.js";
-import {
-  createJoinRequest,
-  getJoinRequests,
-  getJoinRequestUser,
-  respondToJoinRequest,
-} from "../../db/requests.store.js";
+import { requestsStore } from "../../db/requests.store.js";
 
 const dictionaryService = new DictionaryService();
 
@@ -174,12 +169,12 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       return reply.code(404).send({ message: "Chat not found" });
     }
     const chatInfo: any = { ...chat };
-    const me = await getUserByClerkId(clerkUserId);
+    const me = await usersStore.getUserByClerkId(clerkUserId);
     if (!me) {
       return reply.code(404).send({ message: "User not found" });
     }
     if (request.server.chatService.isAdmin(chat, me._id)) {
-      chatInfo.requests = await getJoinRequests(chatId);
+      chatInfo.requests = await requestsStore.getJoinRequests(chatId);
     }
     return reply.status(200).send({
       ...chatInfo,
@@ -272,7 +267,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       if (!requester || !["owner", "admin"].includes(requester.role)) {
         return reply.code(403).send({ message: "Not allowed" });
       }
-      const userToInvite = await getUserByUsername(username.trim());
+      const userToInvite = await usersStore.getUserByUsername(username.trim());
 
       if (!userToInvite) {
         return reply.code(404).send({ message: "User not found" });
@@ -416,7 +411,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       }
 
       // Create join request (throws RequestError when one is already pending)
-      const joinRequest = await createJoinRequest(chatId, clerkUserId);
+      const joinRequest = await requestsStore.createJoinRequest(chatId, clerkUserId);
 
       // 7️⃣ Notify admins (WS)
       for (const participant of chat.participants) {
@@ -481,7 +476,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       }
 
       // 5️⃣ Fetch pending requests (oldest first)
-      return getJoinRequests(chatId);
+      return requestsStore.getJoinRequests(chatId);
     } catch (err) {
       request.log.error(err, "Failed to load join requests");
       throw err;
@@ -514,8 +509,8 @@ export default async function chatIdRoutes(app: FastifyInstance) {
         throw app.httpErrors.forbidden("Only admins can manage join requests");
       }
 
-      const requesterId = await getJoinRequestUser(requestId);
-      await respondToJoinRequest({
+      const requesterId = await requestsStore.getJoinRequestUser(requestId);
+      await requestsStore.respondToJoinRequest({
         chatId,
         requestId,
         action,
@@ -574,7 +569,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       await request.server.chatService.leaveChat(chatId, targettedUserId);
 
       const messageServce = new MessageService();
-      const targetUser = await getUserByClerkId(targettedUserId);
+      const targetUser = await usersStore.getUserByClerkId(targettedUserId);
 
       const systemMessage = await messageServce.createMessage({
         clerkUserId: clerkUserId,

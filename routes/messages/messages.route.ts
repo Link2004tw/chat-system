@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
-import { getChatById } from "../../db/chats.store.js";
+import { chatsStore } from "../../db/chats.store.js";
 
 interface SendMessageBody {
   content: string;
@@ -43,7 +43,7 @@ export default async function messagesRoutes(app: FastifyInstance) {
     // 3. Verify user is a participant
     const user = await getOrCreateUserById(clerkUserId);
 
-    const chat = await getChatById(chatId);
+    const chat = await chatsStore.getChatById(chatId);
     if (!chat) {
       throw app.httpErrors.notFound("Chat not found");
     }

@@ -11,7 +11,7 @@ import routes from "./routes/index.js";
 import { ChatService } from "./services/chat.service.js";
 import { MessageService } from "./services/message.service.js";
 import { WebSocket } from "ws";
-import { firestore, isFirestoreEmulator } from "./db/firestore.js";
+import { initCouch } from "./db/couch.js";
 import websocketChatPlugin from "./plugins/websocket.js";
 const app = fastify({ logger: true }); //true
 await app.register(clerkAuthPlugin);
@@ -83,21 +83,17 @@ app.register(import("@fastify/rate-limit"), {
   keyGenerator: (req: any) => req.auth?.userId || req.ip,
 });
 
-// Data layer: Firestore is the sole datastore now (MongoDB cut over in
-// phase 7 — see FIREBASE_MIGRATION.md). Boot requires a usable config:
-// `FIRESTORE_EMULATOR_HOST` for local dev, or a Firebase service account
-// for production.
+// Data layer: CouchDB is the sole datastore (migrated from Firestore — see
+// COUCHDB_MIGRATION.md). Boot creates the 7 entity DBs + Mango indexes
+// idempotently; requires `COUCHDB_URL` (the local dev container's URL).
 try {
-  firestore();
-  console.log(
-    "Firestore:",
-    isFirestoreEmulator() ? "emulator (FIRESTORE_EMULATOR_HOST)" : "live project",
-  );
+  await initCouch();
+  console.log("CouchDB: ready (" + process.env.COUCHDB_URL?.replace(/\/\/[^@]*@/, "//***@") + ")");
 } catch (err) {
   console.error(
-    "Firestore not configured:",
+    "CouchDB not configured:",
     err instanceof Error ? err.message : err,
-    "\nSet FIRESTORE_EMULATOR_HOST (local dev) or FIREBASE_SERVICE_ACCOUNT (prod).",
+    "\nSet COUCHDB_URL (see .env.example / COUCHDB_MIGRATION.md).",
   );
   process.exit(1);
 }

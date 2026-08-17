@@ -1,14 +1,10 @@
-// Firestore-backed user service — cutover (phase 7). Thin delegate over
+// CouchDB-backed user service — cutover (phase 7). Thin delegate over
 // `db/users.store.ts`; the public functions keep their old signatures so
 // routes and WS plugins are unchanged.
 
 import type { FastifyInstance } from "fastify";
 import { clerkClient } from "@clerk/fastify";
-import {
-  getOrCreateUserByClerkId,
-  getUserByClerkId,
-  updateUserProfile as storeUpdateUserProfile,
-} from "../db/users.store.js";
+import { usersStore } from "../db/users.store.js";
 
 /** Shape of the Clerk auth payload passed in (request.auth or a user doc). */
 interface ClerkAuthLike {
@@ -33,7 +29,7 @@ export async function getOrCreateUser(fastify: FastifyInstance, clerkUser: any) 
     { profileImageUrl: claims?.image || "" };
   if (claims?.email) input.email = claims.email;
   if (claims?.username) input.username = claims.username;
-  const user = await getOrCreateUserByClerkId(userId, input);
+  const user = await usersStore.getOrCreateUserByClerkId(userId, input);
   fastify.log.info(`Created or loaded local user: @${user.username}`);
   return user;
 }
@@ -43,11 +39,11 @@ export async function updateUserProfile(
   clerkId: string,
   updates: { username?: string; profileImageUrl?: string },
 ) {
-  return storeUpdateUserProfile(clerkId, updates);
+  return usersStore.updateUserProfile(clerkId, updates);
 }
 
 export async function getOrCreateUserById(clerkUserId: string) {
-  const existing = await getUserByClerkId(clerkUserId);
+  const existing = await usersStore.getUserByClerkId(clerkUserId);
   if (existing) return existing;
 
   // Fetch latest data from Clerk on first sight.
@@ -61,5 +57,5 @@ export async function getOrCreateUserById(clerkUserId: string) {
   if (primaryEmail) input.email = primaryEmail;
   const name = clerkUser.username || clerkUser.firstName;
   if (name) input.username = name;
-  return getOrCreateUserByClerkId(clerkUserId, input);
+  return usersStore.getOrCreateUserByClerkId(clerkUserId, input);
 }

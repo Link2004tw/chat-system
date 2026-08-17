@@ -13,7 +13,7 @@
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import type { App as FirebaseApp } from "firebase-admin/app";
 import { getMessaging } from "firebase-admin/messaging";
-import { getPushTokens } from "../db/users.store.js";
+import { usersStore } from "../db/users.store.js";
 import { getServiceAccountJson } from "../utils/serviceAccount.js";
 
 let _app: FirebaseApp | null = null;
@@ -71,7 +71,7 @@ export async function sendNewMessagePush(
     const others = recipientClerkIds.filter((id) => id !== input.senderClerkId);
     if (others.length === 0) return;
 
-    const tokens = await getPushTokens(others);
+    const tokens = await usersStore.getPushTokens(others);
     if (tokens.length === 0) return;
 
     const response = await getMessaging(firebaseApp).sendEachForMulticast({

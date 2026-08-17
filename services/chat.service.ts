@@ -1,43 +1,18 @@
-// Firestore-backed chat service — cutover (phase 7). Thin delegate over
+// CouchDB-backed chat service — cutover (phase 7). Thin delegate over
 // `db/chats.store.ts` and `db/messages.store.ts`. The class API (method
 // names + argument shapes) is unchanged so routes and WS plugins keep
 // working; user references are Clerk IDs now (was Mongo ObjectIds).
 
-import {
-  addMember,
-  canSendMessage as storeCanSendMessage,
-  createGroupChat as storeCreateGroupChat,
-  deleteChat,
-  getChatById,
-  getChatByName,
-  getChatSummaries,
-  getOrCreateDM,
-  getOrCreateDMIds,
-  getOrCreateDMs,
-  getRoomName,
-  getSharedRoomCount,
-  getUnreadCountForUser,
-  getUserChats,
-  isAdmin as storeIsAdmin,
-  isOwner as storeIsOwner,
-  isUserInChat as storeIsUserInChat,
-  makeAsRead,
-  removeMember,
-  renameChat,
-  searchChats,
-  setMemberRole,
-  updateChatAccess,
-  updateChatSendPolicy,
-  type ChatView,
-} from "../db/chats.store.js";
-import { createMessage as storeCreateMessage } from "../db/messages.store.js";
+import { chatsStore } from "../db/chats.store.js";
+import { messagesStore } from "../db/messages.store.js";
+import type { ChatView } from "../db/chats.store.js";
 
 export class ChatService {
   // -------------------------
   // Get all chats a user is in
   // -------------------------
   async getUserChats(clerkUserId: string) {
-    return getUserChats(clerkUserId);
+    return chatsStore.getUserChats(clerkUserId);
   }
 
   // -------------------------
@@ -50,7 +25,7 @@ export class ChatService {
     access: "public" | "private" | "protected" = "public",
     canSendMessages: "everyone" | "admins" = "everyone",
   ) {
-    return storeCreateGroupChat({
+    return chatsStore.createGroupChat({
       creatorId: id,
       name: name.trim(),
       memberIds: participantIds,
@@ -63,15 +38,14 @@ export class ChatService {
   // Get chat by name
   // -------------------------
   async getChatByName(name: string) {
-    return getChatByName(name);
+    return chatsStore.getChatByName(name);
   }
 
   // -------------------------
   // Get chat messages with pagination
   // -------------------------
   async getChatMessages(chatId: string, limit = 50, before?: string) {
-    const { getMessages } = await import("../db/messages.store.js");
-    return getMessages(chatId, limit, before);
+    return messagesStore.getMessages(chatId, limit, before);
   }
 
   // -------------------------
@@ -85,7 +59,7 @@ export class ChatService {
     event?: "join" | "leave" | "kick" | "invite" | "room-update",
     replyToMessageId?: string,
   ) {
-    return storeCreateMessage({
+    return messagesStore.createMessage({
       clerkUserId,
       chatId,
       content,
@@ -99,77 +73,77 @@ export class ChatService {
   // Get or create DM chat
   // -------------------------
   async getOrCreateDM(userAId: string, userBId: string) {
-    return getOrCreateDM(userAId, userBId);
+    return chatsStore.getOrCreateDM(userAId, userBId);
   }
 
   async getOrCreateDMIds(userAId: string, userBId: string) {
-    return getOrCreateDMIds(userAId, userBId);
+    return chatsStore.getOrCreateDMIds(userAId, userBId);
   }
 
   // Get or create multiple DMs for a user with a list of friends
   async getOrCreateDMs(userId: string, friendIds: string[]): Promise<string[]> {
-    return getOrCreateDMs(userId, friendIds);
+    return chatsStore.getOrCreateDMs(userId, friendIds);
   }
 
   async getChatById(chatId: string) {
-    return getChatById(chatId);
+    return chatsStore.getChatById(chatId);
   }
 
   isUserInChat(chat: ChatView, userId: string): boolean {
-    return storeIsUserInChat(chat, userId);
+    return chatsStore.isUserInChat(chat, userId);
   }
   // -------------------------
   // Permission helpers
   // -------------------------
   isOwner(chat: ChatView, userId: string) {
-    return storeIsOwner(chat, userId);
+    return chatsStore.isOwner(chat, userId);
   }
 
   isAdmin(chat: ChatView, userId: string) {
-    return storeIsAdmin(chat, userId);
+    return chatsStore.isAdmin(chat, userId);
   }
 
   canSendMessage(chat: ChatView, userId: string) {
-    return storeCanSendMessage(chat, userId);
+    return chatsStore.canSendMessage(chat, userId);
   }
 
   // -------------------------
   // Get chat name by ID
   // -------------------------
   async getRoomName(chatId: string, viewerId?: string) {
-    return getRoomName(chatId, viewerId);
+    return chatsStore.getRoomName(chatId, viewerId);
   }
 
   async getUnreadCountForUser(chatId: string, id: string): Promise<number> {
-    return getUnreadCountForUser(chatId, id);
+    return chatsStore.getUnreadCountForUser(chatId, id);
   }
 
   async makeAsRead(chatId: string, userId: string) {
-    return makeAsRead(chatId, userId);
+    return chatsStore.makeAsRead(chatId, userId);
   }
 
   // ── Route-facing helpers (phase 7) ────────────────────────────────────
 
   /** `/chats/all` shape for the chat list. */
   async getSummaries(clerkUserId: string) {
-    return getChatSummaries(clerkUserId);
+    return chatsStore.getChatSummaries(clerkUserId);
   }
 
   /** `/chats/search` — public/protected rooms matching a prefix. */
   async search(q: string, clerkUserId: string) {
-    return searchChats(q, clerkUserId);
+    return chatsStore.searchChats(q, clerkUserId);
   }
 
   async joinChat(chatId: string, clerkUserId: string) {
-    return addMember(chatId, clerkUserId, "member");
+    return chatsStore.addMember(chatId, clerkUserId, "member");
   }
 
   async leaveChat(chatId: string, clerkUserId: string) {
-    return removeMember(chatId, clerkUserId);
+    return chatsStore.removeMember(chatId, clerkUserId);
   }
 
   async promoteMember(chatId: string, clerkUserId: string) {
-    return setMemberRole(chatId, clerkUserId, "owner");
+    return chatsStore.setMemberRole(chatId, clerkUserId, "owner");
   }
 
   /** Sets a member's role (owner only; e.g. member <-> admin). */
@@ -178,11 +152,11 @@ export class ChatService {
     targetUserId: string,
     role: "admin" | "member",
   ) {
-    return setMemberRole(chatId, targetUserId, role);
+    return chatsStore.setMemberRole(chatId, targetUserId, role);
   }
 
   async setChatName(chatId: string, name: string) {
-    return renameChat(chatId, name);
+    return chatsStore.renameChat(chatId, name);
   }
 
   async setChatAccess(
@@ -190,21 +164,21 @@ export class ChatService {
     access: "private" | "public" | "protected",
     inviteCode?: string,
   ) {
-    return updateChatAccess(chatId, access, inviteCode);
+    return chatsStore.updateChatAccess(chatId, access, inviteCode);
   }
 
   async setChatSendPolicy(
     chatId: string,
     canSendMessages: "everyone" | "admins",
   ) {
-    return updateChatSendPolicy(chatId, canSendMessages);
+    return chatsStore.updateChatSendPolicy(chatId, canSendMessages);
   }
 
   async destroyChat(chatId: string) {
-    return deleteChat(chatId);
+    return chatsStore.deleteChat(chatId);
   }
 
   async sharedRoomCount(a: string, b: string) {
-    return getSharedRoomCount(a, b);
+    return chatsStore.getSharedRoomCount(a, b);
   }
 }

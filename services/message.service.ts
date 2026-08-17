@@ -1,17 +1,9 @@
-// Firestore-backed message service — cutover (phase 7). Thin delegate over
+// CouchDB-backed message service — cutover (phase 7). Thin delegate over
 // `db/messages.store.ts`. The class API (method names + argument shapes) is
 // unchanged so routes and WS plugins keep working.
 
-import {
-  createMessage as storeCreateMessage,
-  deleteMessage as storeDeleteMessage,
-  editMessage as storeEditMessage,
-  getMediaMessages as storeGetMediaMessages,
-  getMessages as storeGetMessages,
-  markDeletedForUser as storeMarkDeletedForUser,
-  softDeleteMessage as storeSoftDeleteMessage,
-  type MessageView,
-} from "../db/messages.store.js";
+import { messagesStore } from "../db/messages.store.js";
+import type { MessageView } from "../db/messages.store.js";
 
 export type PopulatedMessage = MessageView;
 
@@ -53,15 +45,15 @@ export class MessageService {
     hasMore: boolean;
     nextCursor: string | null;
   }> {
-    return storeGetMessages(chatId, limit, before, forUserId);
+    return messagesStore.getMessages(chatId, limit, before, forUserId);
   }
 
   async markDeletedForUser({ messageId, clerkUserId }: DeleteMessageInput) {
-    return storeMarkDeletedForUser({ messageId, clerkUserId });
+    return messagesStore.markDeletedForUser({ messageId, clerkUserId });
   }
 
   async getMediaMessages(chatId: string): Promise<PopulatedMessage[]> {
-    return storeGetMediaMessages(chatId);
+    return messagesStore.getMediaMessages(chatId);
   }
 
   // Create and save a new message
@@ -69,21 +61,21 @@ export class MessageService {
     if (!input.content?.trim()) {
       throw new Error("Message content cannot be empty");
     }
-    return storeCreateMessage(input);
+    return messagesStore.createMessage(input);
   }
 
   async editMessage({ messageId, newContent, clerkUserId }: EditMessageInput) {
     if (!newContent?.trim()) {
       throw new Error("Message content cannot be empty");
     }
-    return storeEditMessage({ messageId, newContent, clerkUserId });
+    return messagesStore.editMessage({ messageId, newContent, clerkUserId });
   }
 
   async deleteMessage({ messageId, clerkUserId }: DeleteMessageInput) {
-    return storeDeleteMessage({ messageId, clerkUserId });
+    return messagesStore.deleteMessage({ messageId, clerkUserId });
   }
 
   async softDeleteMessage({ messageId, clerkUserId }: DeleteMessageInput) {
-    return storeSoftDeleteMessage({ messageId, clerkUserId });
+    return messagesStore.softDeleteMessage({ messageId, clerkUserId });
   }
 }

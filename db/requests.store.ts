@@ -1,22 +1,34 @@
-// Firestore-backed request store — phase 5 of the MongoDB → Firestore
-// migration.
+// CouchDB-backed request store (migration from Firestore — see tasks.md).
+// Replaces the Firestore implementation in place with the same exported
+// functions/types, so routes and smoke scripts are unchanged.
 //
 // Design:
-//  - `friendRequests/{fromId_toId}` — one doc per unordered pair (sorted
-//    ids), with directional `from`/`to` fields. Duplicate pending requests
-//    in either direction are impossible by construction; after a decline or
-//    cancel the doc is reusable for a new attempt.
-//  - `chatRequests/{chatId_userId}` — one pending join request per user per
-//    chat (doc id prevents duplicates), plus `chatId`/`userId` fields for
-//    queries.
-//  - Response shapes mirror the current Mongoose `.populate()` output so the
+//  - `chat_friendrequests/{fromId_toId}` — one doc per unordered pair
+//    (sorted ids), with directional `from`/`to` fields. Duplicate pending
+//    requests in either direction are impossible by construction; after a
+//    decline or cancel the doc is overwritten for a new attempt.
+//  - `chat_chatrequests/{chatId_userId}` — one pending join request per user
+//    per chat (doc id prevents duplicates), plus `chatId`/`userId` fields
+//    for queries (Mango indexes `["to","status"]` / `["from","status"]` and
+//    `["chatId","status","createdAt"]`).
+//  - Friendship arrays live on `chat_users/{clerkId}.friends`; accept /
+//    remove do two-user RMW with `_rev` + conflict retry. There is a small
+//    non-atomic window (documented risk in tasks.md), unlike Firestore's
+//    transactions.
+//  - Response shapes mirror the old Mongoose `.populate()` output so the
 //    client contract is unchanged.
 
-import { FieldValue } from "firebase-admin/firestore";
-import type { QueryDocumentSnapshot } from "firebase-admin/firestore";
-import { firestore } from "./firestore.js";
-import { getUserByClerkId } from "./users.store.js";
-import { getChatById, getOrCreateDMs, isAdmin } from "./chats.store.js";
+import { couch } from "./couch.js";
+import type { FriendRequestDoc, JoinRequestDoc } from "./schema.js";
+import {
+  CouchUserSchema,
+  FriendRequestDocSchema,
+  JoinRequestDocSchema,
+  isNotFound,
+  parseDoc,
+} from "./schema.js";
+import { usersStore } from "./users.store.js";
+import { chatsStore } from "./chats.store.js";
 
 export type FriendRequestStatus =
   | "pending"
@@ -42,15 +54,6 @@ export class RequestError extends Error {
   }
 }
 
-interface FriendRequestDoc {
-  from: string;
-  to: string;
-  status: FriendRequestStatus;
-  message: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-  respondedAt: Date | null;
-}
 
 /** Populated user shape used inside request/friend responses. */
 export interface RequestUserView {
@@ -81,35 +84,37 @@ export interface JoinRequestView {
   };
 }
 
-const friendRequests = () => firestore().collection("friendRequests");
-const chatRequests = () => firestore().collection("chatRequests");
-const users = () => firestore().collection("users");
+const FRIEND_REQUESTS = "chat_friendrequests";
+const CHAT_REQUESTS = "chat_chatrequests";
+const USERS = "chat_users";
+
+const friendRequests = () => couch().db.use(FRIEND_REQUESTS);
+const chatRequests = () => couch().db.use(CHAT_REQUESTS);
+const users = () => couch().db.use(USERS);
 
 const pairKey = (a: string, b: string) => [a, b].sort().join("_");
 
-function toDate(v: unknown): Date {
-  if (v instanceof Date) return v;
-  if (v && typeof v === "object" && "toDate" in v) {
-    return (v as { toDate(): Date }).toDate();
-  }
-  return new Date(0);
+function isConflict(err: unknown): boolean {
+  const e = err as { statusCode?: number; error?: string };
+  return e?.statusCode === 409 || e?.error === "conflict";
 }
 
-function fromDoc(s: QueryDocumentSnapshot): FriendRequestDoc {
-  const d = s.data();
-  return {
-    from: d.from,
-    to: d.to,
-    status: d.status ?? "pending",
-    message: d.message ?? null,
-    createdAt: toDate(d.createdAt),
-    updatedAt: toDate(d.updatedAt),
-    respondedAt: d.respondedAt ? toDate(d.respondedAt) : null,
-  };
+/** Casts a nano doc to a plain record (nano types are generically typed). */
+function asRecord(doc: unknown): Record<string, unknown> {
+  return doc as unknown as Record<string, unknown>;
+}
+
+function fromDoc(raw: unknown): FriendRequestDoc {
+  return parseDoc(
+    FriendRequestDocSchema,
+    raw,
+    FRIEND_REQUESTS,
+    (raw as { _id?: string } | null)?._id ?? "?",
+  );
 }
 
 async function userView(clerkId: string): Promise<RequestUserView> {
-  const user = await getUserByClerkId(clerkId);
+  const user = await usersStore.getUserByClerkId(clerkId);
   return {
     _id: clerkId,
     userId: clerkId,
@@ -129,35 +134,56 @@ async function toFriendRequestView(
     to,
     status: doc.status,
     message: doc.message,
-    createdAt: doc.createdAt.toISOString(),
-    respondedAt: doc.respondedAt ? doc.respondedAt.toISOString() : null,
+    createdAt: doc.createdAt,
+    respondedAt: doc.respondedAt,
   };
 }
 
 async function friendsList(clerkId: string): Promise<string[]> {
-  const snap = await users().doc(clerkId).get();
-  if (!snap.exists) throw new RequestError("not-found", "User not found");
-  return (snap.data()!.friends as string[]) ?? [];
+  const doc = await users()
+    .get(clerkId)
+    .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+  if (!doc) throw new RequestError("not-found", "User not found");
+  return parseDoc(CouchUserSchema, doc, USERS, clerkId).friends;
+}
+
+/** Read a friend-request doc by pair id (any status), or null. */
+async function loadRequest(requestId: string): Promise<{
+  id: string;
+  doc: FriendRequestDoc;
+  rev: string;
+} | null> {
+  const doc = await friendRequests()
+    .get(requestId)
+    .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+  if (!doc) return null;
+  const r = asRecord(doc);
+  return {
+    id: requestId,
+    doc: fromDoc(doc),
+    rev: (r._rev as string) ?? "",
+  };
 }
 
 /**
  * The friend-request doc between two users (any status), or null — used by
  * the user search / profile routes to compute `friendRequestStatus`.
  */
-export async function getFriendRequestBetween(
+export class RequestsStore {
+  async getFriendRequestBetween(
   a: string,
   b: string,
 ): Promise<FriendRequestView | null> {
-  const snap = await friendRequests().doc(pairKey(a, b)).get();
-  if (!snap.exists) return null;
-  return toFriendRequestView(snap.id, fromDoc(snap as QueryDocumentSnapshot));
+  const found = await loadRequest(pairKey(a, b));
+  if (!found) return null;
+  return toFriendRequestView(found.id, found.doc);
 }
 
 // ── Friend requests ─────────────────────────────────────────────────────
 
 /** Sends (or re-sends) a friend request. Fails if already friends or a
  * request is pending in either direction. */
-export async function sendFriendRequest(
+  async sendFriendRequest(
   senderId: string,
   targetClerkId: string,
   message?: string,
@@ -166,8 +192,8 @@ export async function sendFriendRequest(
     throw new RequestError("self", "Cannot send request to yourself");
   }
   const [sender, target] = await Promise.all([
-    getUserByClerkId(senderId),
-    getUserByClerkId(targetClerkId),
+    usersStore.getUserByClerkId(senderId),
+    usersStore.getUserByClerkId(targetClerkId),
   ]);
   if (!sender || !target) throw new RequestError("not-found", "User not found");
   if (sender.friends.includes(targetClerkId)) {
@@ -175,85 +201,157 @@ export async function sendFriendRequest(
   }
 
   const id = pairKey(senderId, targetClerkId);
-  const ref = friendRequests().doc(id);
-  const snap = await ref.get();
-  if (snap.exists && snap.data()!.status === "pending") {
-    throw new RequestError("already-pending", "Friend request already exists");
-  }
-
-  await ref.set({
+  const now = new Date().toISOString();
+  const body = {
     from: senderId,
     to: targetClerkId,
-    status: "pending",
+    status: "pending" as const,
     message: message?.trim() || null,
-    createdAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
+    createdAt: now,
+    updatedAt: now,
     respondedAt: null,
-  });
-  return { success: true, requestId: id };
+  };
+
+  // Retry loop handles the race where two sends collide on the same pair
+  // (one wins, the loser re-checks and reports already-pending).
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const existing = await friendRequests().get(id).catch(() => null);
+    if (existing && asRecord(existing).status === "pending") {
+      throw new RequestError("already-pending", "Friend request already exists");
+    }
+    try {
+      if (existing) {
+        // Overwrite the reusable (declined/cancelled) doc.
+        await friendRequests().insert(
+          { ...body, _rev: asRecord(existing)._rev } as Record<string, unknown>,
+          id,
+        );
+      } else {
+        await friendRequests().insert(body as Record<string, unknown>, id);
+      }
+      return { success: true, requestId: id };
+    } catch (err) {
+      if (!isConflict(err)) throw err;
+      // Concurrent write to the same pair — re-read and re-validate.
+    }
+  }
+  throw new RequestError("already-pending", "Friend request already exists");
 }
 
 /** Pending requests for a user, split into ingoing/outgoing (newest first). */
-export async function getFriendRequests(clerkId: string): Promise<{
+  async getFriendRequests(clerkId: string): Promise<{
   ingoingRequests: FriendRequestView[];
   outgoingRequests: FriendRequestView[];
 }> {
-  const [ingoingSnaps, outgoingSnaps] = await Promise.all([
-    friendRequests().where("to", "==", clerkId).where("status", "==", "pending").get(),
-    friendRequests().where("from", "==", clerkId).where("status", "==", "pending").get(),
+  // The `by-to-status` / `by-from-status` indexes cover (to|from, status)
+  // without createdAt, so sort newest-first in JS (same as the old store).
+  const [ingoingRes, outgoingRes] = await Promise.all([
+    friendRequests().find({
+      selector: { to: clerkId, status: "pending" },
+      use_index: "by-to-status",
+    }),
+    friendRequests().find({
+      selector: { from: clerkId, status: "pending" },
+      use_index: "by-from-status",
+    }),
   ]);
-  const sortNewest = (docs: QueryDocumentSnapshot[]) =>
+  const sortNewest = (docs: { _id: string }[]) =>
     [...docs].sort(
-      (a, b) => toDate(b.data().createdAt).getTime() - toDate(a.data().createdAt).getTime(),
+      (a, b) =>
+        (asRecord(b).createdAt as string).localeCompare(asRecord(a).createdAt as string),
     );
   const ingoingRequests = await Promise.all(
-    sortNewest(ingoingSnaps.docs).map((s) => toFriendRequestView(s.id, fromDoc(s))),
+    sortNewest(ingoingRes.docs).map((d) => toFriendRequestView(d._id, fromDoc(d))),
   );
   const outgoingRequests = await Promise.all(
-    sortNewest(outgoingSnaps.docs).map((s) => toFriendRequestView(s.id, fromDoc(s))),
+    sortNewest(outgoingRes.docs).map((d) => toFriendRequestView(d._id, fromDoc(d))),
   );
   return { ingoingRequests, outgoingRequests };
 }
 
-async function loadRequest(requestId: string): Promise<{
-  id: string;
-  doc: FriendRequestDoc;
-} | null> {
-  const snap = await friendRequests().doc(requestId).get();
-  if (!snap.exists) return null;
-  return { id: snap.id, doc: fromDoc(snap as QueryDocumentSnapshot) };
+/** Adds a Clerk ID to a user's friends array (RMW with `_rev` retry). */
+  async addFriendToUser(
+  clerkId: string,
+  friendId: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const doc = await users()
+      .get(clerkId)
+      .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+    if (!doc) throw new RequestError("not-found", "User not found");
+    const r = parseDoc(CouchUserSchema, doc, USERS, clerkId);
+    const friends = new Set(r.friends);
+    friends.add(friendId);
+    try {
+      await users().insert(
+        { ...r, friends: [...friends] } as Record<string, unknown>,
+        clerkId,
+      );
+      return;
+    } catch (err) {
+      if (!isConflict(err)) throw err;
+    }
+  }
+  throw new Error(`Could not update friends for ${clerkId}: too many conflicts`);
 }
 
-/** Accepts a pending request sent to [clerkId]; adds mutual friendship in a
- * transaction. */
-export async function acceptFriendRequest(
+/** Removes a Clerk ID from a user's friends array (RMW with `_rev` retry). */
+  async removeFriendFromUser(
+  clerkId: string,
+  friendId: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const doc = await users()
+      .get(clerkId)
+      .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+    if (!doc) throw new RequestError("not-found", "User not found");
+    const r = parseDoc(CouchUserSchema, doc, USERS, clerkId);
+    const friends = new Set(r.friends);
+    friends.delete(friendId);
+    try {
+      await users().insert(
+        { ...r, friends: [...friends] } as Record<string, unknown>,
+        clerkId,
+      );
+      return;
+    } catch (err) {
+      if (!isConflict(err)) throw err;
+    }
+  }
+  throw new Error(`Could not update friends for ${clerkId}: too many conflicts`);
+}
+
+/** Accepts a pending request sent to [clerkId]; adds mutual friendship. */
+  async acceptFriendRequest(
   requestId: string,
   clerkId: string,
 ): Promise<{ success: boolean }> {
-  await firestore().runTransaction(async (tx) => {
-    const ref = friendRequests().doc(requestId);
-    const snap = await tx.get(ref);
-    if (!snap.exists) throw new RequestError("not-found", "Request not found");
-    const doc = fromDoc(snap as unknown as QueryDocumentSnapshot);
-    if (doc.to !== clerkId) {
-      throw new RequestError("not-authorized", "Not authorized to accept this request");
-    }
-    if (doc.status !== "pending") {
-      throw new RequestError("already-processed", "Request already processed");
-    }
-    tx.update(ref, {
+  const found = await loadRequest(requestId);
+  if (!found) throw new RequestError("not-found", "Request not found");
+  if (found.doc.to !== clerkId) {
+    throw new RequestError("not-authorized", "Not authorized to accept this request");
+  }
+  if (found.doc.status !== "pending") {
+    throw new RequestError("already-processed", "Request already processed");
+  }
+
+  // Mark accepted first (blocks re-accepts), then add mutual friendship.
+  await friendRequests().insert(
+    {
+      ...asRecord(await friendRequests().get(requestId)),
       status: "accepted",
-      respondedAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    });
-    tx.update(users().doc(doc.from), { friends: FieldValue.arrayUnion(clerkId) });
-    tx.update(users().doc(clerkId), { friends: FieldValue.arrayUnion(doc.from) });
-  });
+      respondedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as Record<string, unknown>,
+    requestId,
+  );
+  await this.addFriendToUser(found.doc.from, clerkId);
+  await this.addFriendToUser(clerkId, found.doc.from);
   return { success: true };
 }
 
 /** Declines a pending request sent to [clerkId]. */
-export async function declineFriendRequest(
+  async declineFriendRequest(
   requestId: string,
   clerkId: string,
 ): Promise<{ success: boolean }> {
@@ -265,16 +363,20 @@ export async function declineFriendRequest(
   if (found.doc.status !== "pending") {
     throw new RequestError("already-processed", "Request already processed");
   }
-  await friendRequests().doc(requestId).update({
-    status: "declined",
-    respondedAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-  });
+  await friendRequests().insert(
+    {
+      ...asRecord(await friendRequests().get(requestId)),
+      status: "declined",
+      respondedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as Record<string, unknown>,
+    requestId,
+  );
   return { success: true };
 }
 
 /** Cancels (deletes) the caller's own pending outgoing request. */
-export async function cancelFriendRequest(
+  async cancelFriendRequest(
   requestId: string,
   clerkId: string,
 ): Promise<{ success: boolean }> {
@@ -286,43 +388,35 @@ export async function cancelFriendRequest(
   if (found.doc.status !== "pending") {
     throw new RequestError("already-processed", "Request already processed — cannot cancel");
   }
-  await friendRequests().doc(requestId).delete();
+  await friendRequests().destroy(requestId, found.rev);
   return { success: true };
 }
 
 /** Removes a friendship in both directions. */
-export async function removeFriend(
+  async removeFriend(
   clerkId: string,
   friendClerkId: string,
 ): Promise<{ success: boolean }> {
-  await firestore().runTransaction(async (tx) => {
-    const mine = users().doc(clerkId);
-    const theirs = users().doc(friendClerkId);
-    const [me, friend] = await Promise.all([tx.get(mine), tx.get(theirs)]);
-    if (!me.exists || !friend.exists) {
-      throw new RequestError("not-found", "User not found");
-    }
-    tx.update(mine, { friends: FieldValue.arrayRemove(friendClerkId) });
-    tx.update(theirs, { friends: FieldValue.arrayRemove(clerkId) });
-  });
+  await this.removeFriendFromUser(clerkId, friendClerkId);
+  await this.removeFriendFromUser(friendClerkId, clerkId);
   return { success: true };
 }
 
 /** A user's friends, each with a ready-to-use DM chat id. */
-export async function getFriends(clerkId: string): Promise<
+  async getFriends(clerkId: string): Promise<
   (RequestUserView & { dmChatId: string })[]
 > {
   const ids = await friendsList(clerkId);
   const views = await Promise.all(ids.map((id) => userView(id)));
-  const dmChatIds = await getOrCreateDMs(clerkId, ids);
+  const dmChatIds = await chatsStore.getOrCreateDMs(clerkId, ids);
   return views.map((v, i) => ({ ...v, dmChatId: dmChatIds[i]! }));
 }
 
-export async function getFriendCount(clerkId: string): Promise<number> {
+  async getFriendCount(clerkId: string): Promise<number> {
   return (await friendsList(clerkId)).length;
 }
 
-export async function isFriend(
+  async isFriend(
   clerkId: string,
   otherId: string,
 ): Promise<boolean> {
@@ -333,11 +427,11 @@ export async function isFriend(
 
 /** Requests to join a protected chat. Fails if already a member or a request
  * is already pending. */
-export async function createJoinRequest(
+  async createJoinRequest(
   chatId: string,
   clerkUserId: string,
 ): Promise<{ status: string; requestId: string }> {
-  const chat = await getChatById(chatId);
+  const chat = await chatsStore.getChatById(chatId);
   if (!chat) throw new RequestError("invalid-chat", "Chat not found");
   if (chat.access !== "protected") {
     throw new RequestError("invalid-chat", "Join requests are only allowed for protected rooms");
@@ -346,36 +440,53 @@ export async function createJoinRequest(
   if (member) throw new RequestError("already-pending", "You are already a member of this chat");
 
   const id = `${chatId}_${clerkUserId}`;
-  const ref = chatRequests().doc(id);
-  const snap = await ref.get();
-  if (snap.exists && snap.data()!.status === "pending") {
-    throw new RequestError("already-pending", "Join request already pending");
-  }
-
-  await ref.set({
+  const now = new Date().toISOString();
+  const body: Omit<JoinRequestDoc, "_id" | "_rev"> = {
     chatId,
     userId: clerkUserId,
     status: "pending",
-    createdAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-  });
-  return { status: "pending", requestId: id };
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const existing = await chatRequests()
+      .get(id)
+      .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+    if (existing && parseDoc(JoinRequestDocSchema, existing, CHAT_REQUESTS, id).status === "pending") {
+      throw new RequestError("already-pending", "Join request already pending");
+    }
+    try {
+      if (existing) {
+        await chatRequests().insert(
+          { ...body, _rev: asRecord(existing)._rev } as Record<string, unknown>,
+          id,
+        );
+      } else {
+        await chatRequests().insert(body as Record<string, unknown>, id);
+      }
+      return { status: "pending", requestId: id };
+    } catch (err) {
+      if (!isConflict(err)) throw err;
+    }
+  }
+  throw new RequestError("already-pending", "Join request already pending");
 }
 
 /** Pending join requests for a chat, oldest first. */
-export async function getJoinRequests(chatId: string): Promise<JoinRequestView[]> {
-  const snaps = await chatRequests()
-    .where("chatId", "==", chatId)
-    .where("status", "==", "pending")
-    .orderBy("createdAt", "asc")
-    .get();
+  async getJoinRequests(chatId: string): Promise<JoinRequestView[]> {
+  const res = await chatRequests().find({
+    selector: { chatId, status: "pending" },
+    sort: [{ createdAt: "asc" }],
+    use_index: "by-chat-status",
+  });
   const views: JoinRequestView[] = [];
-  for (const s of snaps.docs) {
-    const userId = s.data().userId as string;
-    const user = await getUserByClerkId(userId);
+  for (const d of res.docs) {
+    const userId = (asRecord(d).userId as string) ?? "";
+    const user = await usersStore.getUserByClerkId(userId);
     views.push({
-      requestId: s.id,
-      requestedAt: toDate(s.data().createdAt).toISOString(),
+      requestId: d._id,
+      requestedAt: (asRecord(d).createdAt as string) ?? "",
       user: {
         userId,
         username: user?.username ?? "",
@@ -388,16 +499,18 @@ export async function getJoinRequests(chatId: string): Promise<JoinRequestView[]
 }
 
 /** The Clerk ID of the user who made a join request, or null. */
-export async function getJoinRequestUser(
+  async getJoinRequestUser(
   requestId: string,
 ): Promise<string | null> {
-  const snap = await chatRequests().doc(requestId).get();
-  if (!snap.exists) return null;
-  return (snap.data()!.userId as string) ?? null;
+  const doc = await chatRequests()
+    .get(requestId)
+    .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+  if (!doc) return null;
+  return parseDoc(JoinRequestDocSchema, doc, CHAT_REQUESTS, requestId).userId;
 }
 
 /** Accept (adds the member) or reject a join request. Admin/owner only. */
-export async function respondToJoinRequest({
+  async respondToJoinRequest({
   chatId,
   requestId,
   action,
@@ -408,36 +521,47 @@ export async function respondToJoinRequest({
   action: "accept" | "reject";
   clerkUserId: string;
 }): Promise<{ success: boolean }> {
-  const chat = await getChatById(chatId);
+  const chat = await chatsStore.getChatById(chatId);
   if (!chat) throw new RequestError("invalid-chat", "Chat not found");
-  if (!isAdmin(chat, clerkUserId)) {
+  if (!chatsStore.isAdmin(chat, clerkUserId)) {
     throw new RequestError("not-authorized", "Only admins can manage join requests");
   }
 
-  const ref = chatRequests().doc(requestId);
-  const snap = await ref.get();
-  if (!snap.exists || snap.data()!.chatId !== chatId) {
+  const doc = await chatRequests()
+    .get(requestId)
+    .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+  if (!doc) throw new RequestError("not-found", "Join request not found");
+  const joinDoc = parseDoc(JoinRequestDocSchema, doc, CHAT_REQUESTS, requestId);
+  if (joinDoc.chatId !== chatId) {
     throw new RequestError("not-found", "Join request not found");
   }
-  if (snap.data()!.status !== "pending") {
+  if (joinDoc.status !== "pending") {
     throw new RequestError("already-processed", "Join request already processed");
   }
 
   if (action === "accept") {
-    const userId = snap.data()!.userId as string;
-    await firestore().batch()
-      .update(ref, { status: "approved", updatedAt: FieldValue.serverTimestamp() })
-      .set(firestore().collection("chats").doc(chatId).collection("members").doc(userId), {
-        userId,
-        role: "member",
-        mutedUntil: null,
-        lastReadMessage: null,
-        lastReadAt: null,
-        joinedAt: FieldValue.serverTimestamp(),
-      })
-      .commit();
+    const userId = joinDoc.userId;
+    await chatRequests().insert(
+      {
+        ...joinDoc,
+        status: "approved",
+        updatedAt: new Date().toISOString(),
+      } as Record<string, unknown>,
+      requestId,
+    );
+    await chatsStore.addMember(chatId, userId, "member");
   } else {
-    await ref.update({ status: "rejected", updatedAt: FieldValue.serverTimestamp() });
+    await chatRequests().insert(
+      {
+        ...joinDoc,
+        status: "rejected",
+        updatedAt: new Date().toISOString(),
+      } as Record<string, unknown>,
+      requestId,
+    );
   }
   return { success: true };
+  }
 }
+
+export const requestsStore = new RequestsStore();

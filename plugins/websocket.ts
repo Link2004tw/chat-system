@@ -19,6 +19,33 @@ const messageService = new MessageService();
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
 
 /**
+ * Maps a Cloudinary / network error to a short, user-safe reason. The
+ * Cloudinary SDK error carries `http_code`/`code` for API rejections and
+ * `code` for network failures; plain messages pass through.
+ */
+function uploadFailureReason(err: any, fallback: string): string {
+  const httpCode =
+    typeof err?.http_code === "number"
+      ? err.http_code
+      : typeof err?.statusCode === "number"
+        ? err.statusCode
+        : null;
+  if (httpCode === 400) return "the file type or content was rejected";
+  if (httpCode === 401 || httpCode === 403)
+    return "the image service rejected the request (credentials?)";
+  if (httpCode === 404) return "the upload destination was not found";
+  if (
+    err?.code === "ENOTFOUND" ||
+    err?.code === "ETIMEDOUT" ||
+    err?.code === "ECONNRESET"
+  )
+    return "a network error occurred while uploading";
+  if (typeof err?.message === "string" && err.message.trim())
+    return err.message.trim();
+  return fallback;
+}
+
+/**
  * Chat-list preview text for a created message: text is shown verbatim;
  * media shows its caption or a short label (mirrors the /chats/all
  * preview), never the raw upload URL.
@@ -356,6 +383,19 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             };
 
             if (data.type === "file-start") {
+              // Only one upload per socket: a client that starts a second
+              // upload while one is still buffering would silently orphan the
+              // first one (and the old chunks), so reject it explicitly.
+              if (pendingFile) {
+                socket.send(
+                  JSON.stringify({
+                    type: "error",
+                    text: "Another upload is already in progress",
+                  }),
+                );
+                return;
+              }
+
               // Validate
               if (
                 typeof data.name !== "string" ||
@@ -388,6 +428,11 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                 receivedBytes: 0,
                 caption: data.caption || null,
               };
+
+              console.log(
+                "File upload started:",
+                { chatId, name: data.name, size: data.size, mime: data.mime },
+              );
 
               socket.send(
                 JSON.stringify({ type: "file-ack", status: "started" }),
@@ -520,12 +565,6 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
               }
             }
           } else {
-            console.log(pendingFile);
-            console.log(
-              "Received binary data of length:",
-              pendingFile?.receivedBytes,
-            );
-            //put them here
             if (!pendingFile) {
               socket.send(
                 JSON.stringify({
@@ -562,12 +601,16 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             socket.send(JSON.stringify({ type: "file-progress", progress }));
 
             if (pendingFile.receivedBytes >= pendingFile.size) {
-              const fullBuffer = Buffer.concat(pendingFile.chunks);
+              const fileName = pendingFile.name;
+              const size = pendingFile.size;
+              const mime = pendingFile.mime;
+              try {
+                const fullBuffer = Buffer.concat(pendingFile.chunks);
 
-              // Safety check (in case client sent extra)
-              if (fullBuffer.length > pendingFile.size) {
-                throw new Error("Received more bytes than declared");
-              }
+                // Safety check (in case client sent extra)
+                if (fullBuffer.length > pendingFile.size) {
+                  throw new Error("Received more bytes than declared");
+                }
               const { url, public_id } = await uploadToCloudinary(fullBuffer, {
                 folder: `chats/${chatId}`,
                 public_id: `${Date.now()}-${pendingFile.name.replace(
@@ -581,7 +624,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                     : "raw",
               });
 
-              console.log("File uploaded to:", url);
+              console.log("File uploaded:", { chatId, url, public_id });
               const message = await messageService.createMessage({
                 content: url,
                 chatId,
@@ -660,6 +703,23 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                   },
                   unreadCount,
                 });
+              }
+              } catch (err: any) {
+                pendingFile = null;
+                console.error(
+                  "File upload failed:",
+                  { chatId, fileName, size, mime },
+                  err,
+                );
+                socket.send(
+                  JSON.stringify({
+                    type: "error",
+                    text: `Upload failed: ${uploadFailureReason(
+                      err,
+                      "the upload could not be completed",
+                    )}`,
+                  }),
+                );
               }
             }
           }

@@ -1,17 +1,8 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { getAuth } from "@clerk/fastify";
-import {
-  acceptFriendRequest,
-  cancelFriendRequest,
-  declineFriendRequest,
-  getFriendCount,
-  getFriendRequests,
-  getFriends,
-  removeFriend,
-  RequestError,
-  sendFriendRequest,
-} from "../../db/requests.store.js";
-import { getUserByClerkId, searchUsers } from "../../db/users.store.js";
+import { requestsStore } from "../../db/requests.store.js";
+import { RequestError } from "../../db/requests.store.js";
+import { usersStore } from "../../db/users.store.js";
 
 type AuthenticatedRequest = FastifyRequest & {
   userId: string; // we'll get it from clerk in preHandler
@@ -61,7 +52,7 @@ export default async function friendRoutes(app: FastifyInstance) {
   app.get("/", { preHandler: requireAuthAndAttachUser }, async (req, reply) => {
     try {
       const userId = (req as AuthenticatedRequest).userId;
-      return await getFriends(userId);
+      return await requestsStore.getFriends(userId);
     } catch (err) {
       req.log.error(err);
       return reply.code(500).send({ error: "Failed to fetch friends" });
@@ -74,7 +65,7 @@ export default async function friendRoutes(app: FastifyInstance) {
     async (req, reply) => {
       try {
         const userId = (req as AuthenticatedRequest).userId;
-        const friendCount = await getFriendCount(userId);
+        const friendCount = await requestsStore.getFriendCount(userId);
         return { friendCount: friendCount || 0 };
       } catch (err) {
         req.log.error(err);
@@ -92,12 +83,12 @@ export default async function friendRoutes(app: FastifyInstance) {
         const userId = (req as AuthenticatedRequest).userId;
         const targetClerkId = (req.params as { clerkId: string }).clerkId;
 
-        const me = await getUserByClerkId(userId);
+        const me = await usersStore.getUserByClerkId(userId);
         if (!me) {
           console.log("User not found for clerkId:", userId);
           return reply.code(404).send({ error: "User not found" });
         }
-        const friend = await getUserByClerkId(targetClerkId);
+        const friend = await usersStore.getUserByClerkId(targetClerkId);
         if (!friend) {
           console.log("Friend not found for clerkId:", targetClerkId);
           return reply.code(404).send({ error: "Friend not found" });
@@ -136,7 +127,7 @@ export default async function friendRoutes(app: FastifyInstance) {
       }
 
       try {
-        const result = await sendFriendRequest(
+        const result = await requestsStore.sendFriendRequest(
           req.userId!,
           targetClerkId,
           message,
@@ -159,7 +150,7 @@ export default async function friendRoutes(app: FastifyInstance) {
     { preHandler: requireAuthAndAttachUser },
     async (req: FastifyRequest, reply) => {
       try {
-        return await getFriendRequests(req.userId!);
+        return await requestsStore.getFriendRequests(req.userId!);
       } catch (err) {
         req.log.error(err);
         return reply.code(500).send({ error: "Failed to fetch requests" });
@@ -177,7 +168,7 @@ export default async function friendRoutes(app: FastifyInstance) {
       const { requestId } = req.params;
 
       try {
-        await acceptFriendRequest(requestId, req.userId!);
+        await requestsStore.acceptFriendRequest(requestId, req.userId!);
         return { success: true, message: "Friend request accepted" };
       } catch (err) {
         const mapped = requestErrorHttp(err, reply);
@@ -198,7 +189,7 @@ export default async function friendRoutes(app: FastifyInstance) {
       const { requestId } = req.params;
 
       try {
-        await declineFriendRequest(requestId, req.userId!);
+        await requestsStore.declineFriendRequest(requestId, req.userId!);
         return { success: true, message: "Friend request declined" };
       } catch (err) {
         const mapped = requestErrorHttp(err, reply);
@@ -220,7 +211,7 @@ export default async function friendRoutes(app: FastifyInstance) {
       console.log("=========================================");
       app.log.info("Cancel requestId:" + requestId);
       try {
-        await cancelFriendRequest(requestId, req.userId!);
+        await requestsStore.cancelFriendRequest(requestId, req.userId!);
         return { success: true, message: "Friend request cancelled" };
       } catch (err) {
         const mapped = requestErrorHttp(err, reply);
@@ -240,7 +231,7 @@ export default async function friendRoutes(app: FastifyInstance) {
     ) => {
       const { friendClerkId } = req.params;
       try {
-        await removeFriend(req.userId!, friendClerkId);
+        await requestsStore.removeFriend(req.userId!, friendClerkId);
         return { success: true, message: "Friend removed successfully" };
       } catch (err) {
         req.log.error(err);
@@ -266,14 +257,14 @@ export default async function friendRoutes(app: FastifyInstance) {
         }
 
         const searchTerm = q.trim();
-        const me = await getUserByClerkId((request as any).userId);
+        const me = await usersStore.getUserByClerkId((request as any).userId);
         if (!me) {
           return reply.code(404).send({ error: "User not found" });
         }
 
-        // Search friends by username prefix (case-insensitive; Firestore has
+        // Search friends by username prefix (case-insensitive; CouchDB has
         // no substring search).
-        const found = await searchUsers(searchTerm, Number(limit) || 5);
+        const found = await usersStore.searchUsers(searchTerm, Number(limit) || 5);
         const friends = found.filter((u) => me.friends.includes(u.userId));
 
         // Format for frontend (safe, no sensitive data)
