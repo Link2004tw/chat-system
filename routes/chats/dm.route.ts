@@ -25,8 +25,7 @@ export default async function dmRoutes(app: FastifyInstance) {
     ]);
 
     const areFriends =
-      currentUser.friends.includes(targetUser._id) &&
-      targetUser.friends.includes(currentUser._id);
+      currentUser.friends.includes(targetUser._id) && targetUser.friends.includes(currentUser._id);
 
     if (!areFriends) {
       throw app.httpErrors.forbidden("You must be friends to start a DM");
@@ -61,17 +60,12 @@ export default async function dmRoutes(app: FastifyInstance) {
     const chats = await request.server.chatService.getUserChats(clerkUserId);
     const dms = chats
       .filter((chat: any) => chat.access === "direct")
-      .sort(
-        (a: any, b: any) =>
-          Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
-      );
+      .sort((a: any, b: any) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 
     // 2. Format DM conversations
     const conversations = dms.map((chat: any) => {
       // There should be only one "other" participant
-      const otherParticipant = chat.participants.find(
-        (p: any) => p.user.userId !== clerkUserId,
-      );
+      const otherParticipant = chat.participants.find((p: any) => p.user.userId !== clerkUserId);
 
       return {
         chatId: chat._id,

@@ -20,13 +20,13 @@ interface ClerkAuthLike {
 
 export async function getOrCreateUser(fastify: FastifyInstance, clerkUser: any) {
   const auth = (clerkUser ?? {}) as ClerkAuthLike;
-  const userId =
-    auth.userId ?? auth.userid ?? auth.sessionClaims?.userid ?? "";
+  const userId = auth.userId ?? auth.userid ?? auth.sessionClaims?.userid ?? "";
   if (!userId) throw new Error("Missing Clerk user id");
 
   const claims = auth.sessionClaims;
-  const input: { email?: string; username?: string; profileImageUrl?: string } =
-    { profileImageUrl: claims?.image || "" };
+  const input: { email?: string; username?: string; profileImageUrl?: string } = {
+    profileImageUrl: claims?.image || "",
+  };
   if (claims?.email) input.email = claims.email;
   if (claims?.username) input.username = claims.username;
   const user = await usersStore.getOrCreateUserByClerkId(userId, input);
@@ -52,8 +52,9 @@ export async function getOrCreateUserById(clerkUserId: string) {
     (e: any) => e.id === clerkUser.primaryEmailAddressId,
   )?.emailAddress;
 
-  const input: { email?: string; username?: string; profileImageUrl?: string } =
-    { profileImageUrl: clerkUser.imageUrl || "" };
+  const input: { email?: string; username?: string; profileImageUrl?: string } = {
+    profileImageUrl: clerkUser.imageUrl || "",
+  };
   if (primaryEmail) input.email = primaryEmail;
   const name = clerkUser.username || clerkUser.firstName;
   if (name) input.username = name;

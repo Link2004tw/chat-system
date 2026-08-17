@@ -33,17 +33,14 @@ function check(name: string, cond: boolean, extra?: unknown) {
 }
 
 async function mintToken(sessionId: string): Promise<string> {
-  const res = await fetch(
-    `${CLERK_API}/sessions/${sessionId}/tokens`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${SK}`,
-        "Content-Type": "application/json",
-      },
-      body: "{}",
+  const res = await fetch(`${CLERK_API}/sessions/${sessionId}/tokens`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${SK}`,
+      "Content-Type": "application/json",
     },
-  );
+    body: "{}",
+  });
   const d = (await res.json()) as { jwt?: string };
   if (!d.jwt) throw new Error(`Token mint failed for ${sessionId}`);
   return d.jwt;
@@ -76,9 +73,7 @@ async function api(
 
 async function main() {
   if (!SK || !ALICE_SESSION || !BOB_SESSION) {
-    console.error(
-      "Missing CLERK_SECRET_KEY / E2E_ALICE_SESSION / E2E_BOB_SESSION",
-    );
+    console.error("Missing CLERK_SECRET_KEY / E2E_ALICE_SESSION / E2E_BOB_SESSION");
     process.exit(2);
   }
 
@@ -102,10 +97,7 @@ async function main() {
   let alice = await mintToken(ALICE_SESSION);
   let bob = await mintToken(BOB_SESSION);
   const refreshTokens = async () => {
-    [alice, bob] = await Promise.all([
-      mintToken(ALICE_SESSION),
-      mintToken(BOB_SESSION),
-    ]);
+    [alice, bob] = await Promise.all([mintToken(ALICE_SESSION), mintToken(BOB_SESSION)]);
   };
   console.log("tokens minted");
 
@@ -124,8 +116,7 @@ async function main() {
   check("user search 200", search.status === 200, search);
   check(
     "user search finds bob",
-    Array.isArray(search.data) &&
-      search.data.some((u: any) => u.username === "cutover_bob"),
+    Array.isArray(search.data) && search.data.some((u: any) => u.username === "cutover_bob"),
     search.data,
   );
 
@@ -133,12 +124,10 @@ async function main() {
   console.log("\n[2] friend request + accept");
   const aliceId = me.data.id as string;
 
-  const sendReq = await api(
-    "POST",
-    "/api/user/friends",
-    alice,
-    { targetClerkId: "user_3HroTPVIlZKPFtbx7QA8Iq6QtUb", message: "hi bob" },
-  );
+  const sendReq = await api("POST", "/api/user/friends", alice, {
+    targetClerkId: "user_3HroTPVIlZKPFtbx7QA8Iq6QtUb",
+    message: "hi bob",
+  });
   check("send friend request 201", sendReq.status === 201, sendReq);
 
   const reqs = await api("GET", "/api/user/friends/requests", bob);
@@ -148,11 +137,7 @@ async function main() {
   check("ingoing request present", !!theirReq, reqs.data);
 
   if (theirReq) {
-    const accept = await api(
-      "PUT",
-      `/api/user/friends/requests/${theirReq._id}/accept`,
-      bob,
-    );
+    const accept = await api("PUT", `/api/user/friends/requests/${theirReq._id}/accept`, bob);
     check("accept request 200", accept.status === 200, accept);
   }
 
@@ -160,27 +145,19 @@ async function main() {
   check("alice friends contains bob", friends.status === 200, friends.data);
   check(
     "friend has dmChatId",
-    Array.isArray(friends.data) &&
-      friends.data.some((f: any) => f.dmChatId),
+    Array.isArray(friends.data) && friends.data.some((f: any) => f.dmChatId),
     friends.data,
   );
 
-  const prof = await api(
-    "GET",
-    "/api/user/user_3HroTPVIlZKPFtbx7QA8Iq6QtUb",
-    alice,
-  );
+  const prof = await api("GET", "/api/user/user_3HroTPVIlZKPFtbx7QA8Iq6QtUb", alice);
   check("profile status friends", prof.data?.friendRequestStatus === "friends", prof.data);
   check("profile has dmId", !!prof.data?.dmId, prof.data);
 
   // ── 3. DMs + group chat ──────────────────────────────────────────────
   console.log("\n[3] DMs + group chat");
-  const dm = await api(
-    "POST",
-    "/api/chats/dm/start",
-    alice,
-    { userId: "user_3HroTPVIlZKPFtbx7QA8Iq6QtUb" },
-  );
+  const dm = await api("POST", "/api/chats/dm/start", alice, {
+    userId: "user_3HroTPVIlZKPFtbx7QA8Iq6QtUb",
+  });
   check("dm/start 200/201", dm.status === 200 || dm.status === 201, dm);
   const dmChatId = dm.data?.chatId;
   check("dm has chatId", !!dmChatId, dm.data);
@@ -188,26 +165,17 @@ async function main() {
   const dmConvs = await api("GET", "/api/chats/dm/conversations", alice);
   check("dm conversations 200", dmConvs.status === 200, dmConvs.data);
 
-  const group = await api(
-    "POST",
-    "/api/chats",
-    alice,
-    {
-      name: "E2E Cutover Room",
-      participantIds: [],
-      access: "public",
-      canSendMessages: "everyone",
-    },
-  );
+  const group = await api("POST", "/api/chats", alice, {
+    name: "E2E Cutover Room",
+    participantIds: [],
+    access: "public",
+    canSendMessages: "everyone",
+  });
   check("create group 201", group.status === 201, group);
   const groupId = group.data?._id;
   check("group has id", !!groupId, group.data);
 
-  const byName = await api(
-    "GET",
-    "/api/chats/by-name/E2E%20Cutover%20Room",
-    alice,
-  );
+  const byName = await api("GET", "/api/chats/by-name/E2E%20Cutover%20Room", alice);
   check("by-name finds group", byName.status === 200 && !!byName.data?._id, byName.data);
 
   const all = await api("GET", "/api/chats/all", alice);
@@ -225,20 +193,13 @@ async function main() {
   // exercised in [5b] after he's accepted into the group.
   console.log("\n[4] messages (REST)");
   await refreshTokens();
-  const msg1 = await api(
-    "POST",
-    `/api/chats/${groupId}/messages`,
-    alice,
-    { content: "hello from alice" },
-  );
+  const msg1 = await api("POST", `/api/chats/${groupId}/messages`, alice, {
+    content: "hello from alice",
+  });
   check("send message 201", msg1.status === 201, msg1);
   check("message id present", !!msg1.data?._id, msg1.data);
 
-  const hist = await api(
-    "GET",
-    `/api/chats/${groupId}/messages?limit=50`,
-    alice,
-  );
+  const hist = await api("GET", `/api/chats/${groupId}/messages?limit=50`, alice);
   check("history 200", hist.status === 200, hist.data);
   check(
     "history returns room name + canSendMessages",
@@ -246,12 +207,9 @@ async function main() {
     hist.data,
   );
 
-  const edit = await api(
-    "PATCH",
-    `/api/chats/${groupId}/messages/${msg1.data._id}`,
-    alice,
-    { content: "hello from alice (edited)" },
-  );
+  const edit = await api("PATCH", `/api/chats/${groupId}/messages/${msg1.data._id}`, alice, {
+    content: "hello from alice (edited)",
+  });
   check("edit message 200", edit.status === 200, edit);
   check("edit flags isEdited", edit.data?.isEdited === true, edit.data);
 
@@ -262,25 +220,17 @@ async function main() {
   check("chats/search 200", searchChats.status === 200, searchChats.data);
   check(
     "search finds group",
-    Array.isArray(searchChats.data) &&
-      searchChats.data.some((c: any) => c.chatId === groupId),
+    Array.isArray(searchChats.data) && searchChats.data.some((c: any) => c.chatId === groupId),
     searchChats.data,
   );
 
   // make the group protected (alice is owner), then bob requests to join
-  const setAccess = await api(
-    "PUT",
-    `/api/chats/${groupId}/access`,
-    alice,
-    { access: "protected" },
-  );
+  const setAccess = await api("PUT", `/api/chats/${groupId}/access`, alice, {
+    access: "protected",
+  });
   check("set access protected", setAccess.status === 200, setAccess);
 
-  const joinReq = await api(
-    "POST",
-    `/api/chats/${groupId}/join-request`,
-    bob,
-  );
+  const joinReq = await api("POST", `/api/chats/${groupId}/join-request`, bob);
   check("join-request 201", joinReq.status === 201, joinReq.data);
 
   const joinReqs = await api("GET", `/api/chats/${groupId}/requests`, alice);
@@ -293,12 +243,9 @@ async function main() {
 
   const reqId = joinReqs.data?.[0]?.requestId;
   if (reqId) {
-    const acceptJoin = await api(
-      "PUT",
-      `/api/chats/${groupId}/requests/${reqId}`,
-      alice,
-      { action: "accept" },
-    );
+    const acceptJoin = await api("PUT", `/api/chats/${groupId}/requests/${reqId}`, alice, {
+      action: "accept",
+    });
     check("accept join request", acceptJoin.status === 200, acceptJoin);
   }
 
@@ -308,19 +255,12 @@ async function main() {
 
   // ── 5b. Member sends + deletes (bob is now in the group) ─────────────
   console.log("\n[5b] member message + delete");
-  const msg2 = await api(
-    "POST",
-    `/api/chats/${groupId}/messages`,
-    bob,
-    { content: "hello from bob" },
-  );
+  const msg2 = await api("POST", `/api/chats/${groupId}/messages`, bob, {
+    content: "hello from bob",
+  });
   check("bob sends message", msg2.status === 201, msg2);
 
-  const hist2 = await api(
-    "GET",
-    `/api/chats/${groupId}/messages?limit=50`,
-    alice,
-  );
+  const hist2 = await api("GET", `/api/chats/${groupId}/messages?limit=50`, alice);
   const histContents = (hist2.data?.messages ?? []).map((m: any) => m.content);
   check(
     "history has both messages (system messages may also be present)",
@@ -330,56 +270,35 @@ async function main() {
     hist2.data,
   );
 
-  const del = await api(
-    "DELETE",
-    `/api/chats/${groupId}/messages/${msg2.data._id}`,
-    bob,
-  );
+  const del = await api("DELETE", `/api/chats/${groupId}/messages/${msg2.data._id}`, bob);
   check("delete message 200", del.status === 200, del);
 
   // ── 6. Dictionary + push token + public key ──────────────────────────
   console.log("\n[6] dictionary + push + public-key");
   await refreshTokens();
-  const pubKey = await api(
-    "POST",
-    "/api/user/public-key",
-    alice,
-    { encPublicKey: "MIIB-test-public-key-material" },
-  );
+  const pubKey = await api("POST", "/api/user/public-key", alice, {
+    encPublicKey: "MIIB-test-public-key-material",
+  });
   check("register public key", pubKey.status === 200, pubKey);
 
   const pubKeyGet = await api("GET", "/api/user/public-key", bob);
   check("read public key shape", pubKeyGet.status === 200, pubKeyGet.data);
 
-  const pushTok = await api(
-    "POST",
-    "/api/user/push-token",
-    bob,
-    { token: "fcm-test-token-123" },
-  );
+  const pushTok = await api("POST", "/api/user/push-token", bob, { token: "fcm-test-token-123" });
   check("register push token", pushTok.status === 200, pushTok);
 
-  const dictPut = await api(
-    "PUT",
-    `/api/chats/${groupId}/dictionary`,
-    alice,
-    {
-      dictionary: {
-        ciphertext: "base64-cipher",
-        iv: "iv",
-        authTag: "tag",
-        version: 1,
-        wraps: [],
-      },
+  const dictPut = await api("PUT", `/api/chats/${groupId}/dictionary`, alice, {
+    dictionary: {
+      ciphertext: "base64-cipher",
+      iv: "iv",
+      authTag: "tag",
+      version: 1,
+      wraps: [],
     },
-  );
+  });
   check("save dictionary", dictPut.status === 200, dictPut);
 
-  const dictGet = await api(
-    "GET",
-    `/api/chats/${groupId}/dictionary`,
-    alice,
-  );
+  const dictGet = await api("GET", `/api/chats/${groupId}/dictionary`, alice);
   check("read dictionary version 1", dictGet.data?.dictionary?.version === 1, dictGet.data);
 
   // ── 7. Unread / mark-read via WS-adjacent REST paths ─────────────────

@@ -16,10 +16,12 @@
 
 import { randomUUID } from "node:crypto";
 import { couch } from "./couch.js";
+import * as cache from "./cache.js";
+import { asRecord, isConflict } from "./db-util.js";
 import type { ChatDoc, MemberDoc } from "./schema.js";
 import { ChatDocSchema, MemberDocSchema, isNotFound, parseDoc } from "./schema.js";
 import { usersStore } from "./users.store.js";
-import { decryptMessage } from "../utils/ecryptHelper.js";
+import { decryptMessage } from "../utils/encryptHelper.js";
 
 export type ChatAccess = "direct" | "private" | "public" | "protected";
 export type ChatSendPolicy = "everyone" | "admins";
@@ -47,6 +49,7 @@ export interface ChatView {
   createdBy: string;
   inviteCode: string | null;
   dmKey: string | null;
+  pictureUrl: string | null;
   canSendMessages: ChatSendPolicy;
   lastMessage: string | null;
   lastMessageAt: string | null;
@@ -63,16 +66,6 @@ const members = () => couch().db.use(MEMBERS);
 
 function dmKeyFor(a: string, b: string): string {
   return [a, b].sort().join("_");
-}
-
-function isConflict(err: unknown): boolean {
-  const e = err as { statusCode?: number; error?: string };
-  return e?.statusCode === 409 || e?.error === "conflict";
-}
-
-/** Casts a nano doc to a plain record (nano types are generically typed). */
-function asRecord<T = unknown>(doc: unknown): Record<string, T> {
-  return doc as unknown as Record<string, T>;
 }
 
 /** Reads the chat doc, or null. */
@@ -109,662 +102,789 @@ async function memberDocs(chatId: string): Promise<MemberDoc[]> {
  */
 export class ChatsStore {
   async toChatView(chatId: string): Promise<ChatView | null> {
-  const doc = await chatDocData(chatId);
-  if (!doc) return null;
-  const memberList = await memberDocs(chatId);
+    // Read-through: a cached ChatView is authoritative until invalidated by a
+    // membership/chat write (TTL 2 min is the safety net for any miss).
+    const cached = await cache.getChatCached<ChatView>(chatId);
+    if (cached) return cached;
 
-  const participants: ChatParticipantView[] = [];
-  for (const m of memberList) {
-    const user = await usersStore.getUserByClerkId(m.userId);
-    participants.push({
-      user: {
-        _id: m.userId,
-        userId: m.userId,
-        username: user?.username ?? "",
-        profileImageUrl: user?.profileImageUrl ?? "",
-      },
-      role: m.role,
-      mutedUntil: m.mutedUntil,
-      lastReadMessage: m.lastReadMessage,
-      lastReadAt: m.lastReadAt,
-    });
-  }
+    const doc = await chatDocData(chatId);
+    if (!doc) return null;
+    const memberList = await memberDocs(chatId);
 
-  return {
-    _id: chatId,
-    name: doc.name,
-    access: doc.access,
-    createdBy: doc.createdBy,
-    inviteCode: doc.inviteCode ?? null,
-    dmKey: doc.dmKey ?? null,
-    canSendMessages: doc.canSendMessages,
-    lastMessage: doc.lastMessage,
-    lastMessageAt: doc.lastMessageAt,
-    createdAt: doc.createdAt,
-    updatedAt: doc.updatedAt,
-    participants,
-  };
-}
-
-/** Fetches a chat view by id (chatId or DM key), or null. */
-  async getChatById(chatId: string): Promise<ChatView | null> {
-  return this.toChatView(chatId);
-}
-
-/** All chats a user belongs to, newest first (mirrors getUserChats). */
-  async getUserChats(clerkId: string): Promise<ChatView[]> {
-  // Chat list via the `by-userId` Mango index on chat_members.
-  const res = await members().find({
-    selector: { userId: clerkId },
-    fields: ["chatId"],
-    use_index: "by-userId",
-  });
-
-  const chatIds = [
-    ...new Set(
-      res.docs
-        .map((d) => asRecord(d).chatId as string | undefined)
-        .filter((c): c is string => typeof c === "string"),
-    ),
-  ];
-  const views = await Promise.all(chatIds.map((id) => this.toChatView(id)));
-  views.sort((a, b) => Date.parse(b!.createdAt) - Date.parse(a!.createdAt));
-  return views.filter((v): v is ChatView => v !== null);
-}
-
-/**
- * Creates a group chat with [creatorId] as owner and [memberIds] as members.
- * User IDs are Clerk IDs. Returns the created chat view.
- */
-  async createGroupChat({
-  creatorId,
-  name,
-  memberIds,
-  access = "public",
-  canSendMessages = "everyone",
-}: {
-  creatorId: string;
-  name: string;
-  memberIds: string[];
-  access?: Exclude<ChatAccess, "direct">;
-  canSendMessages?: ChatSendPolicy;
-}): Promise<ChatView> {
-  const unique = [...new Set([creatorId, ...memberIds])];
-  const chatId = randomUUID();
-  const now = new Date().toISOString();
-
-  await chats().insert(
-    {
-      name,
-      access,
-      createdBy: creatorId,
-      inviteCode: null,
-      dmKey: null,
-      canSendMessages,
-      lastMessage: null,
-      lastMessageAt: null,
-      createdAt: now,
-      updatedAt: now,
-    } as Record<string, unknown>,
-    chatId,
-  );
-
-  for (const userId of unique) {
-    await members()
-      .insert(
-        {
-          chatId,
-          userId,
-          role: userId === creatorId ? "owner" : "member",
-          mutedUntil: null,
-          lastReadMessage: null,
-          lastReadAt: null,
-          joinedAt: now,
-        } as Record<string, unknown>,
-        `${chatId}:${userId}`,
-      )
-      .catch((err) => {
-        // Idempotent member writes: a duplicate doc is fine.
-        if (!isConflict(err)) throw err;
+    const participants: ChatParticipantView[] = [];
+    for (const m of memberList) {
+      const user = await usersStore.getUserPublicProfile(m.userId);
+      participants.push({
+        user: {
+          _id: m.userId,
+          userId: m.userId,
+          username: user?.username ?? "",
+          profileImageUrl: user?.profileImageUrl ?? "",
+        },
+        role: m.role,
+        mutedUntil: m.mutedUntil,
+        lastReadMessage: m.lastReadMessage,
+        lastReadAt: m.lastReadAt,
       });
+    }
+
+    const view: ChatView = {
+      _id: chatId,
+      name: doc.name,
+      access: doc.access,
+      createdBy: doc.createdBy,
+      inviteCode: doc.inviteCode ?? null,
+      dmKey: doc.dmKey ?? null,
+      pictureUrl: doc.pictureUrl ?? null,
+      canSendMessages: doc.canSendMessages,
+      lastMessage: doc.lastMessage,
+      lastMessageAt: doc.lastMessageAt,
+      createdAt: doc.createdAt,
+      updatedAt: doc.updatedAt,
+      participants,
+    };
+    await cache.cacheChat(chatId, view);
+    return view;
   }
 
-  return (await this.toChatView(chatId))!;
-}
+  /** Fetches a chat view by id (chatId or DM key), or null. */
+  async getChatById(chatId: string): Promise<ChatView | null> {
+    return this.toChatView(chatId);
+  }
 
-/**
- * Gets (or atomically creates) the DM between two users. The doc ID is the
- * sorted dmKey, so concurrent calls converge on the same chat (PUT → 409 =
- * already exists → read).
- */
-  async getOrCreateDM(
-  userA: string,
-  userB: string,
-): Promise<ChatView> {
-  const dmKey = dmKeyFor(userA, userB);
-  const existing = await this.getChatById(dmKey);
-  if (existing) return existing;
+  /** All chats a user belongs to, newest first (mirrors getUserChats). */
+  async getUserChats(clerkId: string): Promise<ChatView[]> {
+    // Chat list via the `by-userId` Mango index on chat_members.
+    const res = await members().find({
+      selector: { userId: clerkId },
+      fields: ["chatId"],
+      use_index: "by-userId",
+    });
 
-  const now = new Date().toISOString();
-  try {
+    const chatIds = [
+      ...new Set(
+        res.docs
+          .map((d) => asRecord(d).chatId as string | undefined)
+          .filter((c): c is string => typeof c === "string"),
+      ),
+    ];
+    const views = await Promise.all(chatIds.map((id) => this.toChatView(id)));
+    views.sort((a, b) => Date.parse(b!.createdAt) - Date.parse(a!.createdAt));
+    return views.filter((v): v is ChatView => v !== null);
+  }
+
+  /**
+   * Creates a group chat with [creatorId] as owner and [memberIds] as members.
+   * User IDs are Clerk IDs. Returns the created chat view.
+   */
+  async createGroupChat({
+    creatorId,
+    name,
+    memberIds,
+    access = "public",
+    canSendMessages = "everyone",
+  }: {
+    creatorId: string;
+    name: string;
+    memberIds: string[];
+    access?: Exclude<ChatAccess, "direct">;
+    canSendMessages?: ChatSendPolicy;
+  }): Promise<ChatView> {
+    const unique = [...new Set([creatorId, ...memberIds])];
+    const chatId = randomUUID();
+    const now = new Date().toISOString();
+
     await chats().insert(
       {
-        name: "",
-        access: "direct",
-        createdBy: userA,
+        name,
+        access,
+        createdBy: creatorId,
         inviteCode: null,
-        dmKey,
-        canSendMessages: "everyone",
+        dmKey: null,
+        canSendMessages,
         lastMessage: null,
         lastMessageAt: null,
         createdAt: now,
         updatedAt: now,
       } as Record<string, unknown>,
-      dmKey,
+      chatId,
     );
-  } catch (err) {
-    if (!isConflict(err)) throw err;
-    // Lost the race — the chat already exists.
+
+    for (const userId of unique) {
+      await members()
+        .insert(
+          {
+            chatId,
+            userId,
+            role: userId === creatorId ? "owner" : "member",
+            mutedUntil: null,
+            lastReadMessage: null,
+            lastReadAt: null,
+            joinedAt: now,
+          } as Record<string, unknown>,
+          `${chatId}:${userId}`,
+        )
+        .catch((err) => {
+          // Idempotent member writes: a duplicate doc is fine.
+          if (!isConflict(err)) throw err;
+        });
+    }
+
+    return (await this.toChatView(chatId))!;
   }
 
-  for (const userId of [userA, userB]) {
-    await members()
-      .insert(
+  /**
+   * Gets (or atomically creates) the DM between two users. The doc ID is the
+   * sorted dmKey, so concurrent calls converge on the same chat (PUT → 409 =
+   * already exists → read).
+   */
+  async getOrCreateDM(userA: string, userB: string): Promise<ChatView> {
+    const dmKey = dmKeyFor(userA, userB);
+    const existing = await this.getChatById(dmKey);
+    if (existing) return existing;
+
+    const now = new Date().toISOString();
+    try {
+      await chats().insert(
         {
-          chatId: dmKey,
-          userId,
-          role: "member",
-          mutedUntil: null,
-          lastReadMessage: null,
-          lastReadAt: null,
-          joinedAt: now,
+          name: "",
+          access: "direct",
+          createdBy: userA,
+          inviteCode: null,
+          dmKey,
+          canSendMessages: "everyone",
+          lastMessage: null,
+          lastMessageAt: null,
+          createdAt: now,
+          updatedAt: now,
         } as Record<string, unknown>,
-        `${dmKey}:${userId}`,
-      )
-      .catch((err) => {
-        if (!isConflict(err)) throw err;
-      });
+        dmKey,
+      );
+    } catch (err) {
+      if (!isConflict(err)) throw err;
+      // Lost the race — the chat already exists.
+    }
+
+    for (const userId of [userA, userB]) {
+      await members()
+        .insert(
+          {
+            chatId: dmKey,
+            userId,
+            role: "member",
+            mutedUntil: null,
+            lastReadMessage: null,
+            lastReadAt: null,
+            joinedAt: now,
+          } as Record<string, unknown>,
+          `${dmKey}:${userId}`,
+        )
+        .catch((err) => {
+          if (!isConflict(err)) throw err;
+        });
+    }
+
+    return (await this.toChatView(dmKey))!;
   }
 
-  return (await this.toChatView(dmKey))!;
-}
+  /** Returns just the DM chat id (creating it if needed). */
+  async getOrCreateDMIds(userA: string, userB: string): Promise<string> {
+    const dmKey = dmKeyFor(userA, userB);
+    const chat = await this.getChatById(dmKey);
+    if (chat) return chat._id;
+    await this.getOrCreateDM(userA, userB);
+    return dmKey;
+  }
 
-/** Returns just the DM chat id (creating it if needed). */
-  async getOrCreateDMIds(
-  userA: string,
-  userB: string,
-): Promise<string> {
-  const dmKey = dmKeyFor(userA, userB);
-  const chat = await this.getChatById(dmKey);
-  if (chat) return chat._id;
-  await this.getOrCreateDM(userA, userB);
-  return dmKey;
-}
+  /** Creates (or returns) a DM for [userId] with each of [friendIds]. */
+  async getOrCreateDMs(userId: string, friendIds: string[]): Promise<string[]> {
+    return Promise.all(friendIds.map((f) => this.getOrCreateDMIds(userId, f)));
+  }
 
-/** Creates (or returns) a DM for [userId] with each of [friendIds]. */
-  async getOrCreateDMs(
-  userId: string,
-  friendIds: string[],
-): Promise<string[]> {
-  return Promise.all(friendIds.map((f) => this.getOrCreateDMIds(userId, f)));
-}
-
-/** Finds a chat by exact name, or null (via the `by-name` Mango index). */
+  /** Finds a chat by exact name, or null (via the `by-name` Mango index). */
   async getChatByName(name: string): Promise<ChatView | null> {
-  const res = await chats().find({
-    selector: { name },
-    limit: 1,
-    use_index: "by-name",
-  });
-  if (res.docs.length === 0) return null;
-  return this.toChatView(res.docs[0]!._id);
-}
+    const res = await chats().find({
+      selector: { name },
+      limit: 1,
+      use_index: "by-name",
+    });
+    if (res.docs.length === 0) return null;
+    return this.toChatView(res.docs[0]!._id);
+  }
 
-/** Room display name: DM → the other user's username; else the chat name. */
-  async getRoomName(
-  chatId: string,
-  viewerId?: string,
-): Promise<string> {
-  const chat = await this.getChatById(chatId);
-  if (!chat) throw new Error("Chat not found");
-  if (chat.access !== "direct") return chat.name || "Chat";
-  const other = chat.participants.find((p) => p.user.userId !== viewerId);
-  return other?.user.username || "DM Chat";
-}
+  /** Room display name: DM → the other user's username; else the chat name. */
+  async getRoomName(chatId: string, viewerId?: string): Promise<string> {
+    const chat = await this.getChatById(chatId);
+    if (!chat) throw new Error("Chat not found");
+    if (chat.access !== "direct") return chat.name || "Chat";
+    const other = chat.participants.find((p) => p.user.userId !== viewerId);
+    return other?.user.username || "DM Chat";
+  }
 
-// ── Membership / permission helpers ─────────────────────────────────────
+  // ── Membership / permission helpers ─────────────────────────────────────
 
   isUserInChat(chat: ChatView, clerkId: string): boolean {
-  return chat.participants.some((p) => p.user.userId === clerkId);
-}
+    return chat.participants.some((p) => p.user.userId === clerkId);
+  }
 
   isOwner(chat: ChatView, clerkId: string): boolean {
-  return chat.participants.some(
-    (p) => p.user.userId === clerkId && p.role === "owner",
-  );
-}
+    return chat.participants.some((p) => p.user.userId === clerkId && p.role === "owner");
+  }
 
   isAdmin(chat: ChatView, clerkId: string): boolean {
-  return chat.participants.some(
-    (p) => p.user.userId === clerkId && (p.role === "owner" || p.role === "admin"),
-  );
-}
+    return chat.participants.some(
+      (p) => p.user.userId === clerkId && (p.role === "owner" || p.role === "admin"),
+    );
+  }
 
   canSendMessage(chat: ChatView, clerkId: string): boolean {
-  const member = chat.participants.find((p) => p.user.userId === clerkId);
-  if (!member) return false;
-  if (member.role === "guest") return false;
-  if (member.mutedUntil && Date.parse(member.mutedUntil) > Date.now()) {
-    return false;
+    const member = chat.participants.find((p) => p.user.userId === clerkId);
+    if (!member) return false;
+    if (member.role === "guest") return false;
+    if (member.mutedUntil && Date.parse(member.mutedUntil) > Date.now()) {
+      return false;
+    }
+    if (chat.canSendMessages === "admins" && member.role !== "admin" && member.role !== "owner") {
+      return false;
+    }
+    return true;
   }
-  if (chat.canSendMessages === "admins" && member.role !== "admin" && member.role !== "owner") {
-    return false;
-  }
-  return true;
-}
 
-/**
- * Marks the newest message as read for [clerkId] (mirrors makeAsRead).
- * Uses the chat doc's lastMessage fields, maintained by message creation.
- */
+  /**
+   * Marks the newest message as read for [clerkId] (mirrors makeAsRead).
+   * Uses the chat doc's lastMessage fields, maintained by message creation.
+   */
   async makeAsRead(
-  chatId: string,
-  clerkId: string,
-): Promise<{ updated: boolean; lastReadMessage: string | null }> {
-  const chat = await chatDocData(chatId);
-  if (!chat) throw new Error("Chat not found or user not a participant");
-  if (!chat.lastMessage) {
-    return { updated: false, lastReadMessage: null };
+    chatId: string,
+    clerkId: string,
+  ): Promise<{ updated: boolean; lastReadMessage: string | null }> {
+    const chat = await chatDocData(chatId);
+    if (!chat) throw new Error("Chat not found or user not a participant");
+    if (!chat.lastMessage) {
+      return { updated: false, lastReadMessage: null };
+    }
+    const memberId = `${chatId}:${clerkId}`;
+    const doc = await members()
+      .get(memberId)
+      .catch(() => null);
+    if (!doc) throw new Error("Chat not found or user not a participant");
+    await members().insert(
+      {
+        ...asRecord(doc),
+        lastReadMessage: chat.lastMessage,
+        lastReadAt: new Date().toISOString(),
+      } as Record<string, unknown>,
+      memberId,
+    );
+    // The member's read cursor is part of the ChatView; their unread count
+    // changed too (invalidateChat also busts the chat's unread keys).
+    await Promise.all([cache.invalidateChat(chatId), cache.invalidateUnreadUser(chatId, clerkId)]);
+    return { updated: true, lastReadMessage: chat.lastMessage };
   }
-  const memberId = `${chatId}:${clerkId}`;
-  const doc = await members().get(memberId).catch(() => null);
-  if (!doc) throw new Error("Chat not found or user not a participant");
-  await members().insert(
-    {
-      ...asRecord(doc),
-      lastReadMessage: chat.lastMessage,
-      lastReadAt: new Date().toISOString(),
-    } as Record<string, unknown>,
-    memberId,
-  );
-  return { updated: true, lastReadMessage: chat.lastMessage };
-}
 
-/**
- * Unread count for a member (messages after their last read that they
- * didn't author). Two minimal Mango queries (id-only) on `chat_messages`
- * via the `by-chat-created` index, minus the user's own messages.
- */
-  async getUnreadCountForUser(
-  chatId: string,
-  clerkId: string,
-): Promise<number> {
-  const member = await members()
-    .get(`${chatId}:${clerkId}`)
-    .catch(() => null);
-  if (!member) throw new Error("Chat not found or user not a participant");
-
-  const lastReadAt = asRecord(member).lastReadAt as string | null;
-  const msgDb = couch().db.use("chat_messages");
-  const baseSelector = {
-    chatId,
-    isDeleted: false,
-    ...(lastReadAt ? { createdAt: { $gt: lastReadAt } } : {}),
-  };
-
-  const [allRes, ownRes] = await Promise.all([
-    msgDb.find({
-      selector: baseSelector,
-      fields: ["_id"],
-      limit: 100000,
-      use_index: "by-chat-created",
-    }),
-    msgDb.find({
-      selector: { ...baseSelector, authorId: clerkId },
-      fields: ["_id"],
-      limit: 100000,
-      use_index: "by-chat-created",
-    }),
-  ]);
-  return allRes.docs.length - ownRes.docs.length;
-}
-
-// ── Route-facing operations (phase 7 cutover) ───────────────────────────
-
-/** Short label shown in the chat list for media messages without a caption. */
-  mediaPreviewLabel(contentType?: string): string {
-  switch (contentType) {
-    case "image":
-      return "📷 Photo";
-    case "video":
-      return "🎬 Video";
-    case "file":
-      return "📎 File";
-    default:
-      return "📎 Attachment";
+  /**
+   * Read-receipt cursor: moves the member's read position forward to a
+   * specific message (id + createdAt). Forward-only — an ack older than the
+   * current cursor is a no-op, so out-of-order room acks never regress the
+   * cursor. The chat-list tap-to-read path keeps using [makeAsRead]; both
+   * write the same member fields.
+   */
+  async advanceReadCursor(
+    chatId: string,
+    clerkId: string,
+    messageId: string,
+    createdAt: string,
+  ): Promise<{
+    updated: boolean;
+    lastReadMessage: string | null;
+    lastReadAt: string | null;
+  }> {
+    const memberId = `${chatId}:${clerkId}`;
+    const doc = await members()
+      .get(memberId)
+      .catch(() => null);
+    if (!doc) throw new Error("Chat not found or user not a participant");
+    const member = parseDoc(MemberDocSchema, doc, MEMBERS, memberId);
+    if (member.lastReadAt && member.lastReadAt >= createdAt) {
+      return {
+        updated: false,
+        lastReadMessage: member.lastReadMessage,
+        lastReadAt: member.lastReadAt,
+      };
+    }
+    await members().insert(
+      {
+        ...asRecord(doc),
+        lastReadMessage: messageId,
+        lastReadAt: createdAt,
+      } as Record<string, unknown>,
+      memberId,
+    );
+    await Promise.all([cache.invalidateChat(chatId), cache.invalidateUnreadUser(chatId, clerkId)]);
+    return { updated: true, lastReadMessage: messageId, lastReadAt: createdAt };
   }
-}
 
-/** Decrypts a stored message's preview text (mirrors the /chats/all route). */
-  decryptPreview(d: {
-  contentType?: string;
-  content?: string;
-  caption?: string | null;
-  iv?: string | null;
-  authTag?: string | null;
-}): string {
-  const isText = d.contentType === "text" || d.contentType === "system";
-  // Media messages carry no ciphertext unless they have a caption, so there
-  // is nothing to decrypt — show a friendly label instead of a blank preview.
-  if (!d.iv || !d.authTag) {
-    return isText ? "" : this.mediaPreviewLabel(d.contentType);
+  /**
+   * userId → lastReadAt for every member of a chat (read receipts are
+   * derived from these cursors). Sorted newest-first for stable seenBy
+   * ordering.
+   */
+  async getMemberReadCursors(chatId: string): Promise<Map<string, string>> {
+    const membersList = await memberDocs(chatId);
+    const cursors = new Map<string, string>();
+    for (const m of membersList) {
+      if (m.lastReadAt) cursors.set(m.userId, m.lastReadAt);
+    }
+    return cursors;
   }
-  const cipher = isText ? d.content ?? "" : d.caption ?? "";
-  try {
-    const decrypted = decryptMessage({
-      content: cipher,
-      iv: d.iv,
-      authTag: d.authTag,
-    });
-    if (decrypted.trim()) return decrypted;
-  } catch {
-    return "[Unable to decrypt message]";
-  }
-  return this.mediaPreviewLabel(d.contentType);
-}
 
-/**
- * The `/chats/all` shape: every chat for [clerkId] with a decrypted
- * last-message preview, unread count, and the group-vs-DM fields — exactly
- * what the old Mongo route formatted by hand.
- */
-  async getChatSummaries(clerkId: string): Promise<unknown[]> {
-  const views = await this.getUserChats(clerkId);
-  views.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  /**
+   * Unread count for a member (messages after their last read that they
+   * didn't author). Two minimal Mango queries (id-only) on `chat_messages`
+   * via the `by-chat-created` index, minus the user's own messages.
+   */
+  async getUnreadCountForUser(chatId: string, clerkId: string): Promise<number> {
+    // Read-through (TTL 30 s); invalidated on read/message writes so the value
+    // is never stale past the next write.
+    const cached = await cache.getUnreadCached<number>(chatId, clerkId);
+    if (cached !== undefined) return cached;
 
-  const out: unknown[] = [];
-  for (const chat of views) {
-    const base: Record<string, unknown> = {
-      _id: chat._id,
-      name: chat.name || null,
-      access: chat.access,
-      unreadCount: await this.getUnreadCountForUser(chat._id, clerkId),
-      updatedAt: chat.updatedAt,
-      lastMessage: null,
+    const member = await members()
+      .get(`${chatId}:${clerkId}`)
+      .catch(() => null);
+    if (!member) throw new Error("Chat not found or user not a participant");
+
+    const lastReadAt = asRecord(member).lastReadAt as string | null;
+    const msgDb = couch().db.use("chat_messages");
+    const baseSelector = {
+      chatId,
+      isDeleted: false,
+      ...(lastReadAt ? { createdAt: { $gt: lastReadAt } } : {}),
     };
 
-    if (chat.lastMessage) {
-      const msgDoc = await couch()
-        .db.use("chat_messages")
-        .get(chat.lastMessage)
-        .catch(() => null);
-      if (msgDoc) {
-        const m = asRecord(msgDoc);
-        const author = await usersStore.getUserByClerkId((m.authorId as string) ?? "");
-        const preview = this.decryptPreview({
-          ...(m.contentType !== undefined ? { contentType: m.contentType as string } : {}),
-          ...(m.content !== undefined ? { content: m.content as string } : {}),
-          caption: (m.caption as string | null) ?? null,
-          iv: (m.iv as string | null) ?? null,
-          authTag: (m.authTag as string | null) ?? null,
-        });
-        base.lastMessage = {
-          content: preview,
-          contentType: m.contentType,
-          // Raw media URL so clients can render a thumbnail in the chat
-          // list (text/system messages have no URL).
-          mediaUrl:
-            m.contentType !== "text" && m.contentType !== "system"
-              ? (m.content as string) ?? null
-              : null,
-          sentAt: (m.createdAt as string) ?? null,
-          senderId: author?.username ?? "",
-        };
-      }
-    }
+    const [allRes, ownRes] = await Promise.all([
+      msgDb.find({
+        selector: baseSelector,
+        fields: ["_id"],
+        limit: 100000,
+        use_index: "by-chat-created",
+      }),
+      msgDb.find({
+        selector: { ...baseSelector, authorId: clerkId },
+        fields: ["_id"],
+        limit: 100000,
+        use_index: "by-chat-created",
+      }),
+    ]);
+    const count = allRes.docs.length - ownRes.docs.length;
+    await cache.cacheUnread(chatId, clerkId, count);
+    return count;
+  }
 
-    if (chat.access !== "direct") {
-      out.push({
-        ...base,
-        participantCount: chat.participants.length,
-        previewMembers: chat.participants
-          .slice(0, 3)
-          .map((p) => p.user.username || "User"),
-      });
-    } else {
-      const other = chat.participants.find((p) => p.user.userId !== clerkId);
-      out.push({
-        ...base,
-        otherUser: other
-          ? {
-              clerkId: other.user.userId,
-              name: other.user.username || "User",
-              imageUrl: other.user.profileImageUrl || null,
-            }
-          : null,
-      });
+  /**
+   * Unread messages in [chatId] that mention [clerkId] (`@name`) or were
+   * sent with `@all`. Mirrors `getUnreadCountForUser`'s cursor semantics
+   * (createdAt > lastReadAt, not deleted); own `@all` messages never count.
+   * Used for the chat-list "mentioned" badge and mention pushes.
+   */
+  async getUnreadMentionedCountForUser(chatId: string, clerkId: string): Promise<number> {
+    const member = await members()
+      .get(`${chatId}:${clerkId}`)
+      .catch(() => null);
+    if (!member) throw new Error("Chat not found or user not a participant");
+
+    const lastReadAt = asRecord(member).lastReadAt as string | null;
+    const msgDb = couch().db.use("chat_messages");
+    const selector = {
+      chatId,
+      isDeleted: false,
+      ...(lastReadAt ? { createdAt: { $gt: lastReadAt } } : {}),
+    };
+    const res = await msgDb.find({
+      selector,
+      fields: ["mentions", "mentionAll", "authorId"],
+      limit: 100000,
+      use_index: "by-chat-created",
+    });
+    return res.docs.filter((d: any) => {
+      if (d.authorId === clerkId) return false;
+      if (d.mentionAll === true) return true;
+      return (d.mentions ?? []).some((m: { userId?: string }) => m.userId === clerkId);
+    }).length;
+  }
+
+  // ── Route-facing operations (phase 7 cutover) ───────────────────────────
+
+  /** Short label shown in the chat list for media messages without a caption. */
+  mediaPreviewLabel(contentType?: string): string {
+    switch (contentType) {
+      case "image":
+        return "📷 Photo";
+      case "video":
+        return "🎬 Video";
+      case "audio":
+        return "🎵 Audio";
+      case "file":
+        return "📎 File";
+      default:
+        return "📎 Attachment";
     }
   }
-  return out;
-}
 
-/**
- * `/chats/search` — public/protected rooms matching [q] (prefix match on
- * the lowercased name; no substring search) that the user hasn't joined,
- * with `isRequested` set for protected rooms the user already asked to join.
- */
+  /** Decrypts a stored message's preview text (mirrors the /chats/all route). */
+  decryptPreview(d: {
+    contentType?: string;
+    content?: string;
+    caption?: string | null;
+    iv?: string | null;
+    authTag?: string | null;
+  }): string {
+    const isText = d.contentType === "text" || d.contentType === "system";
+    // No ciphertext metadata: media messages carry none unless they have a
+    // caption (show a friendly label); text messages were stored in plaintext
+    // (legacy/migrated data), so show the content itself rather than a blank
+    // preview.
+    if (!d.iv || !d.authTag) {
+      return isText ? (d.content ?? "") : this.mediaPreviewLabel(d.contentType);
+    }
+    const cipher = isText ? (d.content ?? "") : (d.caption ?? "");
+    try {
+      const decrypted = decryptMessage({
+        content: cipher,
+        iv: d.iv,
+        authTag: d.authTag,
+      });
+      if (decrypted.trim()) return decrypted;
+    } catch {
+      return "[Unable to decrypt message]";
+    }
+    return this.mediaPreviewLabel(d.contentType);
+  }
+
+  /**
+   * Newest non-event (real conversation) message doc for a chat, or null when
+   * the newest few messages are all admin notices. Bounded look-back over the
+   * chat's newest messages (by-chat-created index); only called when the chat's
+   * lastMessage is itself a system/event message.
+   */
+  async findLastRealMessageDoc(chatId: string): Promise<Record<string, unknown> | null> {
+    const res = await couch()
+      .db.use("chat_messages")
+      .find({
+        selector: { chatId, isDeleted: false },
+        sort: [{ createdAt: "desc" }, { _id: "desc" }],
+        limit: 5,
+        use_index: "by-chat-created",
+      });
+    for (const d of res.docs) {
+      const rec = asRecord(d);
+      if (rec.event || rec.contentType === "system") continue;
+      return rec;
+    }
+    return null;
+  }
+
+  /**
+   * The `/chats/all` shape: every chat for [clerkId] with a decrypted
+   * last-message preview, unread count, and the group-vs-DM fields — exactly
+   * what the old Mongo route formatted by hand.
+   */
+  async getChatSummaries(clerkId: string): Promise<unknown[]> {
+    const views = await this.getUserChats(clerkId);
+    views.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+
+    const out: unknown[] = [];
+    for (const chat of views) {
+      const base: Record<string, unknown> = {
+        _id: chat._id,
+        name: chat.name || null,
+        access: chat.access,
+        unreadCount: await this.getUnreadCountForUser(chat._id, clerkId),
+        mentionedCount: await this.getUnreadMentionedCountForUser(chat._id, clerkId),
+        updatedAt: chat.updatedAt,
+        lastMessage: null,
+      };
+
+      if (chat.lastMessage) {
+        const msgDoc = await couch()
+          .db.use("chat_messages")
+          .get(chat.lastMessage)
+          .catch(() => null);
+        if (msgDoc) {
+          // Admin notices ("X updated the room", invites, kicks, role changes)
+          // are stored as system/event messages and bump chat.lastMessage;
+          // using one as the list preview would clobber the last real message
+          // the moment a room is updated. Walk back to the newest real message.
+          let m = asRecord(msgDoc);
+          if ((m.event as string | undefined) || m.contentType === "system") {
+            const real = await this.findLastRealMessageDoc(chat._id);
+            if (real) m = real;
+          }
+          const author = await usersStore.getUserPublicProfile((m.authorId as string) ?? "");
+          const preview = this.decryptPreview({
+            ...(m.contentType !== undefined ? { contentType: m.contentType as string } : {}),
+            ...(m.content !== undefined ? { content: m.content as string } : {}),
+            caption: (m.caption as string | null) ?? null,
+            iv: (m.iv as string | null) ?? null,
+            authTag: (m.authTag as string | null) ?? null,
+          });
+          base.lastMessage = {
+            content: preview,
+            contentType: m.contentType,
+            // Raw media URL so clients can render a thumbnail in the chat
+            // list (text/system messages have no URL).
+            mediaUrl:
+              m.contentType !== "text" && m.contentType !== "system"
+                ? ((m.content as string) ?? null)
+                : null,
+            sentAt: (m.createdAt as string) ?? null,
+            senderId: author?.username ?? "",
+          };
+        }
+      }
+
+      if (chat.access !== "direct") {
+        out.push({
+          ...base,
+          pictureUrl: chat.pictureUrl || null,
+          participantCount: chat.participants.length,
+          previewMembers: chat.participants.slice(0, 3).map((p) => p.user.username || "User"),
+        });
+      } else {
+        const other = chat.participants.find((p) => p.user.userId !== clerkId);
+        out.push({
+          ...base,
+          otherUser: other
+            ? {
+                clerkId: other.user.userId,
+                name: other.user.username || "User",
+                imageUrl: other.user.profileImageUrl || null,
+              }
+            : null,
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * `/chats/search` — public/protected rooms matching [q] (prefix match on
+   * the lowercased name; no substring search) that the user hasn't joined,
+   * with `isRequested` set for protected rooms the user already asked to join.
+   */
   async searchChats(
-  q: string,
-  clerkId: string,
-): Promise<
-  {
-    chatId: string;
-    name: string;
-    access: ChatAccess;
-    participantCount: number;
-    isRequested?: boolean;
-  }[]
-> {
-  const term = q.trim().toLowerCase();
-  const res = await chats().find({
-    selector: { access: { $in: ["public", "protected"] } },
-    limit: 30,
-    use_index: "by-access",
-  });
-
-  const out: {
-    chatId: string;
-    name: string;
-    access: ChatAccess;
-    participantCount: number;
-    isRequested?: boolean;
-  }[] = [];
-  for (const d of res.docs) {
-    const chatId = d._id;
-    const name = (asRecord(d).name as string | undefined) ?? "";
-    if (!name.toLowerCase().startsWith(term)) continue;
-    const view = await this.toChatView(chatId);
-    if (!view) continue;
-    if (view.participants.some((p) => p.user.userId === clerkId)) continue;
-    const entry: {
+    q: string,
+    clerkId: string,
+  ): Promise<
+    {
       chatId: string;
       name: string;
       access: ChatAccess;
       participantCount: number;
       isRequested?: boolean;
-    } = {
+    }[]
+  > {
+    const term = q.trim().toLowerCase();
+    const res = await chats().find({
+      selector: { access: { $in: ["public", "protected"] } },
+      limit: 30,
+      use_index: "by-access",
+    });
+
+    const out: {
+      chatId: string;
+      name: string;
+      access: ChatAccess;
+      participantCount: number;
+      isRequested?: boolean;
+    }[] = [];
+    for (const d of res.docs) {
+      const chatId = d._id;
+      const name = (asRecord(d).name as string | undefined) ?? "";
+      if (!name.toLowerCase().startsWith(term)) continue;
+      const view = await this.toChatView(chatId);
+      if (!view) continue;
+      if (view.participants.some((p) => p.user.userId === clerkId)) continue;
+      const entry: {
+        chatId: string;
+        name: string;
+        access: ChatAccess;
+        participantCount: number;
+        isRequested?: boolean;
+      } = {
+        chatId,
+        name,
+        access: view.access,
+        participantCount: view.participants.length,
+      };
+      if (view.access === "protected") {
+        const reqDoc = await couch()
+          .db.use("chat_chatrequests")
+          .get(`${chatId}_${clerkId}`)
+          .catch(() => null);
+        entry.isRequested = !!reqDoc && asRecord(reqDoc).status === "pending";
+      }
+      out.push(entry);
+      if (out.length >= 10) break;
+    }
+    return out;
+  }
+
+  /** Adds a member to a chat (join / invite / auto-join). */
+  async addMember(chatId: string, clerkId: string, role: MemberRole = "member"): Promise<void> {
+    const memberId = `${chatId}:${clerkId}`;
+    const existing = await members()
+      .get(memberId)
+      .catch(() => null);
+    const now = new Date().toISOString();
+    const base = {
       chatId,
-      name,
-      access: view.access,
-      participantCount: view.participants.length,
+      userId: clerkId,
+      role,
+      mutedUntil: null,
+      lastReadMessage: null,
+      lastReadAt: null,
+      joinedAt: existing ? ((asRecord(existing).joinedAt as string) ?? now) : now,
     };
-    if (view.access === "protected") {
-      const reqDoc = await couch()
-        .db.use("chat_chatrequests")
-        .get(`${chatId}_${clerkId}`)
+    if (existing) {
+      await members().insert(
+        { ...asRecord(existing), ...base } as Record<string, unknown>,
+        memberId,
+      );
+    } else {
+      await members().insert(base as Record<string, unknown>, memberId);
+    }
+    await cache.invalidateChat(chatId);
+  }
+
+  /** Removes a member from a chat (leave / kick). */
+  async removeMember(chatId: string, clerkId: string): Promise<void> {
+    const memberId = `${chatId}:${clerkId}`;
+    const doc = await members()
+      .get(memberId)
+      .catch(() => null);
+    if (!doc) return;
+    await members().destroy(memberId, (doc as { _rev: string })._rev);
+    await cache.invalidateChat(chatId);
+  }
+
+  /** Updates a member's role (owner transfer on leave). */
+  async setMemberRole(chatId: string, clerkId: string, role: MemberRole): Promise<void> {
+    const memberId = `${chatId}:${clerkId}`;
+    const doc = await members()
+      .get(memberId)
+      .catch(() => null);
+    if (!doc) throw new Error("Member not found");
+    await members().insert({ ...asRecord(doc), role } as Record<string, unknown>, memberId);
+    await cache.invalidateChat(chatId);
+  }
+
+  /** RMW on a chat doc: read → patch → PUT with _rev, retrying on conflict. */
+  async patchChat(chatId: string, patch: Record<string, unknown>): Promise<ChatView> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const doc = await chats()
+        .get(chatId)
         .catch(() => null);
-      entry.isRequested =
-        !!reqDoc && asRecord(reqDoc).status === "pending";
+      if (!doc) throw new Error("Chat not found");
+      const merged = {
+        ...asRecord(doc),
+        ...patch,
+      } as Record<string, unknown>;
+      try {
+        await chats().insert(merged, chatId);
+        // Invalidate before re-reading so toChatView rebuilds the fresh view.
+        await cache.invalidateChat(chatId);
+        return (await this.toChatView(chatId))!;
+      } catch (err) {
+        if (!isConflict(err)) throw err;
+      }
     }
-    out.push(entry);
-    if (out.length >= 10) break;
+    throw new Error(`Could not update chat ${chatId}: too many conflicts`);
   }
-  return out;
-}
 
-/** Adds a member to a chat (join / invite / auto-join). */
-  async addMember(
-  chatId: string,
-  clerkId: string,
-  role: MemberRole = "member",
-): Promise<void> {
-  const memberId = `${chatId}:${clerkId}`;
-  const existing = await members().get(memberId).catch(() => null);
-  const now = new Date().toISOString();
-  const base = {
-    chatId,
-    userId: clerkId,
-    role,
-    mutedUntil: null,
-    lastReadMessage: null,
-    lastReadAt: null,
-    joinedAt: existing ? (asRecord(existing).joinedAt as string) ?? now : now,
-  };
-  if (existing) {
-    await members().insert(
-      { ...asRecord(existing), ...base } as Record<string, unknown>,
-      memberId,
-    );
-  } else {
-    await members().insert(base as Record<string, unknown>, memberId);
+  /** Renames a chat (admin only). Returns the updated view. */
+  async renameChat(chatId: string, name: string): Promise<ChatView> {
+    return this.patchChat(chatId, {
+      name,
+      updatedAt: new Date().toISOString(),
+    });
   }
-}
 
-/** Removes a member from a chat (leave / kick). */
-  async removeMember(
-  chatId: string,
-  clerkId: string,
-): Promise<void> {
-  const memberId = `${chatId}:${clerkId}`;
-  const doc = await members().get(memberId).catch(() => null);
-  if (!doc) return;
-  await members().destroy(memberId, (doc as { _rev: string })._rev);
-}
-
-/** Updates a member's role (owner transfer on leave). */
-  async setMemberRole(
-  chatId: string,
-  clerkId: string,
-  role: MemberRole,
-): Promise<void> {
-  const memberId = `${chatId}:${clerkId}`;
-  const doc = await members().get(memberId).catch(() => null);
-  if (!doc) throw new Error("Member not found");
-  await members().insert(
-    { ...asRecord(doc), role } as Record<string, unknown>,
-    memberId,
-  );
-}
-
-/** RMW on a chat doc: read → patch → PUT with _rev, retrying on conflict. */
-  async patchChat(
-  chatId: string,
-  patch: Record<string, unknown>,
-): Promise<ChatView> {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const doc = await chats().get(chatId).catch(() => null);
-    if (!doc) throw new Error("Chat not found");
-    const merged = {
-      ...asRecord(doc),
-      ...patch,
-    } as Record<string, unknown>;
-    try {
-      await chats().insert(merged, chatId);
-      return (await this.toChatView(chatId))!;
-    } catch (err) {
-      if (!isConflict(err)) throw err;
-    }
-  }
-  throw new Error(`Could not update chat ${chatId}: too many conflicts`);
-}
-
-/** Renames a chat (admin only). Returns the updated view. */
-  async renameChat(
-  chatId: string,
-  name: string,
-): Promise<ChatView> {
-  return this.patchChat(chatId, {
-    name,
-    updatedAt: new Date().toISOString(),
-  });
-}
-
-/** Updates access + optional invite code (admin only). */
+  /** Updates access + optional invite code (admin only). */
   async updateChatAccess(
-  chatId: string,
-  access: Exclude<ChatAccess, "direct">,
-  inviteCode?: string,
-): Promise<ChatView> {
-  const patch: Record<string, unknown> = {
-    access,
-    updatedAt: new Date().toISOString(),
-  };
-  if (inviteCode !== undefined) patch.inviteCode = inviteCode || null;
-  return this.patchChat(chatId, patch);
-}
+    chatId: string,
+    access: Exclude<ChatAccess, "direct">,
+    inviteCode?: string,
+  ): Promise<ChatView> {
+    const patch: Record<string, unknown> = {
+      access,
+      updatedAt: new Date().toISOString(),
+    };
+    if (inviteCode !== undefined) patch.inviteCode = inviteCode || null;
+    return this.patchChat(chatId, patch);
+  }
 
-/** Updates the send policy (admin only). */
-  async updateChatSendPolicy(
-  chatId: string,
-  canSendMessages: ChatSendPolicy,
-): Promise<ChatView> {
-  return this.patchChat(chatId, {
-    canSendMessages,
-    updatedAt: new Date().toISOString(),
-  });
-}
+  /** Updates the send policy (admin only). */
+  async updateChatSendPolicy(chatId: string, canSendMessages: ChatSendPolicy): Promise<ChatView> {
+    return this.patchChat(chatId, {
+      canSendMessages,
+      updatedAt: new Date().toISOString(),
+    });
+  }
 
-/** Deletes a chat (empty-room cleanup on leave). */
+  /** Sets the room picture URL (admin only; empty string clears it). */
+  async updateChatPicture(chatId: string, pictureUrl: string): Promise<ChatView> {
+    return this.patchChat(chatId, {
+      pictureUrl: pictureUrl || null,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  /** Deletes a chat (empty-room cleanup on leave). */
   async deleteChat(chatId: string): Promise<void> {
-  const res = await members().list({
-    startkey: `${chatId}:`,
-    endkey: `${chatId}:\ufff0`,
-    include_docs: true,
-  });
-  const deletes = res.rows
-    .filter((r) => r.doc)
-    .map((r) => ({
-      _id: r.id,
-      _rev: (r.doc as { _rev: string })._rev,
-      _deleted: true,
-    }));
-  if (deletes.length > 0) {
-    await members().bulk({ docs: deletes });
+    const res = await members().list({
+      startkey: `${chatId}:`,
+      endkey: `${chatId}:\ufff0`,
+      include_docs: true,
+    });
+    const deletes = res.rows
+      .filter((r) => r.doc)
+      .map((r) => ({
+        _id: r.id,
+        _rev: (r.doc as { _rev: string })._rev,
+        _deleted: true,
+      }));
+    if (deletes.length > 0) {
+      await members().bulk({ docs: deletes });
+    }
+    const chatDoc = await chats()
+      .get(chatId)
+      .catch(() => null);
+    if (chatDoc) {
+      await chats().destroy(chatId, (chatDoc as { _rev: string })._rev);
+    }
+    await cache.invalidateChat(chatId);
   }
-  const chatDoc = await chats().get(chatId).catch(() => null);
-  if (chatDoc) {
-    await chats().destroy(chatId, (chatDoc as { _rev: string })._rev);
-  }
-}
 
-/** Number of chats both users share (for user profiles). */
-  async getSharedRoomCount(
-  a: string,
-  b: string,
-): Promise<number> {
-  const [aRes, bRes] = await Promise.all([
-    members().find({ selector: { userId: a }, fields: ["chatId"], use_index: "by-userId" }),
-    members().find({ selector: { userId: b }, fields: ["chatId"], use_index: "by-userId" }),
-  ]);
-  const aIds = new Set(
-    aRes.docs.map((d) => asRecord(d).chatId as string | undefined).filter((c): c is string => typeof c === "string"),
-  );
-  const bIds = new Set(
-    bRes.docs.map((d) => asRecord(d).chatId as string | undefined).filter((c): c is string => typeof c === "string"),
-  );
-  let count = 0;
-  for (const id of aIds) if (bIds.has(id)) count++;
-  return count;
+  /** Number of chats both users share (for user profiles). */
+  async getSharedRoomCount(a: string, b: string): Promise<number> {
+    const [aRes, bRes] = await Promise.all([
+      members().find({ selector: { userId: a }, fields: ["chatId"], use_index: "by-userId" }),
+      members().find({ selector: { userId: b }, fields: ["chatId"], use_index: "by-userId" }),
+    ]);
+    const aIds = new Set(
+      aRes.docs
+        .map((d) => asRecord(d).chatId as string | undefined)
+        .filter((c): c is string => typeof c === "string"),
+    );
+    const bIds = new Set(
+      bRes.docs
+        .map((d) => asRecord(d).chatId as string | undefined)
+        .filter((c): c is string => typeof c === "string"),
+    );
+    let count = 0;
+    for (const id of aIds) if (bIds.has(id)) count++;
+    return count;
   }
 }
 

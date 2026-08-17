@@ -15,9 +15,7 @@ interface CreateChatBody {
 export default async function chatRoutes(app: FastifyInstance) {
   // Middleware to get authenticated user (reuse across routes)
   const getCurrentUserId = async (request: any) => {
-    //console.log("in get currUser", request.auth);
     const userId = request.auth.userId;
-    //console.log(userId);
     if (!userId) throw app.httpErrors.unauthorized("Authentication required");
     return userId;
   };
@@ -26,7 +24,6 @@ export default async function chatRoutes(app: FastifyInstance) {
   app.get("/", async (request) => {
     const clerkUserId = await getCurrentUserId(request);
     const chats = await request.server.chatService.getUserChats(clerkUserId);
-    //console.log(chats);
     return chats;
   });
 
@@ -69,13 +66,9 @@ export default async function chatRoutes(app: FastifyInstance) {
     const { chatname } = request.params;
 
     const chat = await request.server.chatService.getChatByName(chatname);
-    if (
-      chat &&
-      request.server.chatService.isUserInChat(chat, clerkUserId) === false
-    ) {
+    if (chat && request.server.chatService.isUserInChat(chat, clerkUserId) === false) {
       return null;
     }
-    //console.log(chat);
     return chat;
   });
 
@@ -86,9 +79,7 @@ export default async function chatRoutes(app: FastifyInstance) {
 
       // 2. Fetch and format the chat list (store-backed; identical shape
       //    to the old Mongoose formatting route).
-      const formattedChats = await request.server.chatService.getSummaries(
-        clerkUserId,
-      );
+      const formattedChats = await request.server.chatService.getSummaries(clerkUserId);
 
       return formattedChats;
     } catch (err) {

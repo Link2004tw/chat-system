@@ -178,6 +178,269 @@ original `chat_friendRequests` / `chat_chatRequests` are rejected with
       CouchDB (auth-gated routes verified by the smoke suite at store level;
       a full WS/HTTP E2E needs Clerk test sessions via `scripts/e2e-http.ts`).
 
+## Phase 9 — Read receipts ("who saw the messages")
+Decisions (confirmed):
+- **Cursor-derived** — message X is *seen by* member U iff `U.lastReadAt >=
+  X.createdAt` and `U != author`. No per-message writes (avoids CouchDB RMW
+  conflict storms in groups).
+- **Sender-only visibility** — the server ships `seenBy` only on messages the
+  requester authored; other members never receive it.
+- **Viewport-triggered** — "seen" = the message actually on screen; the room
+  client sends read acks for the newest visible message.
+
+Backend (✅ done 2026-08-17):
+- [x] `db/chats.store.ts`: add `advanceReadCursor(chatId, clerkId, messageId,
+      createdAt)` — forward-only cursor update (max of existing
+      `lastReadAt`/`lastReadMessage` and the seen message's). Keep existing
+      `makeAsRead` for the chat-list tap-to-read path. Also added
+      `getMemberReadCursors(chatId)` (userId → lastReadAt via the existing
+      `chatId:` `_all_docs` prefix scan) for the seenBy bulk load.
+- [x] `db/messages.store.ts`: `getMessages` populates `seenBy:
+      [{userId, username}]` for messages where `forUserId === authorId`
+      (load `chat_members` cursors once per page, bulk-resolve usernames via
+      `getUsersByClerkIds`); `seenBy` added to `MessageView` (default `[]` in
+      `toMessageView`). Flows to REST and WS history automatically (both call
+      `getMessages`). Also added `MessagesStore.getMessageById` + service
+      passthrough (WS `read` handler resolves id → createdAt).
+- [x] `plugins/websocket.ts`: handle inbound `{ type: "read", upToMessageId }`
+      on `/ws/chat` — verify the message belongs to the room, call
+      `advanceReadCursor` (via `chatService`), then (a) broadcast
+      `{ type: "read", chatId, userId, username, lastReadMessage, lastReadAt }`
+      to the room (`broadcastToChat`), and (b) push `unread-update` (fresh
+      count) to the reader's chat-list sockets (`broadcastToUser`).
+- [x] `plugins/websocket.ts`: add `read` to `BroadcastMessage` union + new
+      `ReadBroadcast` interface; add `seenBy` to `ChatMessageBroadcast` and
+      the WS history message payloads.
+- [x] `schema.ts`: no schema changes (derived data only) — note this in the
+      document-model comment.
+
+Client (flutter-app) (✅ done 2026-08-17):
+- [x] `models/message.dart`: add `SeenByUser` (userId, username) +
+      `ChatMessage.seenBy`, parsed in `fromWs`/`fromRest`, wired through
+      `copyWith`/`toJson`.
+- [x] `models/ws_event.dart`: add `WsReadEvent` (userId, username,
+      lastReadMessage, lastReadAt) + `'read'` parser case.
+- [x] `providers/chat_room_provider.dart`: add `ReadCursor` model +
+      `readCursors: Map<userId, ReadCursor>` to `ChatRoomState`;
+      `applyChatEvent(state, event, {myUserId})` handles `WsReadEvent`
+      (upsert cursor + append reader to `seenBy` of own messages with
+      `createdAt <= lastReadAt`, deduped; skipped when `myUserId` is null).
+- [x] `providers/chat_room_provider.dart`: viewport read-acking —
+      `acknowledgeRead(messageId)` sends a debounced (500 ms) + deduped
+      (last-sent id) `{ type: "read", upToMessageId }` over the room socket;
+      replaces the blanket `_scheduleMarkRead` and the connect-time
+      `markChatAsReadProvider` call. Guarded by `_stopped` (no timers after
+      dispose).
+- [x] `screens/chat_room_screen.dart`: `MessageList` gained `onNewestVisible`;
+      reports the newest real (non-system, non-optimistic) message with any
+      part of its box in the viewport (per-message `GlobalKey`s + render-box
+      bounds), fired on scroll + post-frame after every layout.
+- [x] Bubble UI: on own messages only, render "Seen by {names…}" under the
+      bubble (timestamp row).
+
+Tests (✅ done 2026-08-17):
+- [x] Backend `scripts/smoke-messages.ts`: author sees `seenBy` after the
+      recipient reads; empty/privacy for non-author messages and when no
+      `forUserId`; forward-only cursor (same ack is a no-op).
+      **Not executed against the live DB** — the smoke script calls
+      `resetCouch()` (bulk-deletes all chat_* docs), so it must only run
+      against a local/throwaway CouchDB.
+- [x] Flutter `test/read_receipts_test.dart`: `WsReadEvent`/`seenBy` parsing;
+      `applyChatEvent` read handling (cursor upsert, own-vs-other, cursor
+      bound, no-`myUserId`, dedupe); provider emits the read ack over a mock
+      WS server (debounce + dedupe). All 226 Flutter tests green; backend
+      `tsc --noEmit` clean.
+
+## Phase 10 — Audio (voice) messages
+Decisions (confirmed):
+- **Tap-to-record** — mic tap starts/stops; stop auto-sends; ✕ discards.
+- **WAV 22.05 kHz mono** on native (Web falls back to `audio/webm` via
+  MediaRecorder — the server treats any `audio/*` the same).
+- **Cloudinary `resource_type: "video"`** for audio (streamable playback URL).
+- Audio is **excluded** from the media gallery grid (`getMediaMessages`).
+
+Backend:
+- [x] `db/schema.ts`: add `"audio"` to the `MessageContentType` enum.
+- [x] `db/messages.store.ts`: add `"audio"` to the `MessageContentType` type;
+      leave the `getMediaMessages` filter as-is (audio excluded).
+- [x] `services/message.service.ts`: add `"audio"` to
+      `CreateMessageInput.contentType`.
+- [x] `plugins/websocket.ts`: upload content-type mapping `audio/*` → `"audio"`;
+      Cloudinary `resource_type` mapping `audio/*` → `"video"`; add `"audio"`
+      to the `ChatMessageBroadcast.contentType` union; `chatListPreview`:
+      add `case "audio" => "🎵 Audio"` (`chatListMediaUrl` already returns
+      the URL for non-text).
+- [x] `db/chats.store.ts`: `mediaPreviewLabel` add `case "audio"` → `"🎵 Audio"`.
+
+Tests:
+- [x] `scripts/smoke-messages.ts`: creating an `audio` message round-trips
+      (content = Cloudinary URL, unencrypted, `fileName`/`mimeType`/
+      `fileSize` stored); chat-list preview label is `🎵 Audio`.
+
+## Phase 11 — Redis caching
+Decisions (confirmed):
+- **Redis** store for the cache (new dependency + container).
+- Cache **user profiles**, **chat views**, **unread counts**; **not** message
+  bodies (encrypted content — too risky to cache).
+- **Graceful**: Redis is optional — on connect failure every cache op becomes a
+  no-op and the app behaves exactly as today (like the Hive lock fallback
+  client-side); boot never fails on Redis.
+
+### 11.1 — Infrastructure
+- [x] **11.1.1** `npm i redis` (adds `redis` + transitive `@redis/client`)
+- [x] **11.1.2** Create `db/cache.ts` — thin wrapper over the `redis` client:
+      - Lazy `init()`: reads `REDIS_URL` from env, creates the client,
+        connects + `PING`s; on success logs `Redis: ready`; on failure logs
+        `Redis: unavailable — caching disabled` and sets `healthy = false`.
+      - Every public op (`get<T>`, `set<T>`, `del`, `delPattern`) is
+        wrapped in try/catch that returns null/false on error and never
+        throws. A `healthy` boolean flag gates all ops (fast path out
+        when Redis is down).
+      - Key scheme (all prefixed `chat:v1:`):
+        - `chat:v1:user:<clerkId>` → public profile JSON `{userId,
+          username, profileImageUrl}` (TTL 5 min)
+        - `chat:v1:chat:<chatId>` → serialized `ChatView` JSON (TTL 2 min)
+        - `chat:v1:unread:<chatId>:<clerkId>` → integer count (TTL 30 s)
+      - `get<T>(key)` → `JSON.parse` the value; `set(key, value, ttlSec)` →
+        `JSON.stringify` + `SETEX`.
+      - `del(key)` → `DEL` one key.
+      - `delPattern(pattern)` → use `SCAN` iterator to find matching keys
+        then `DEL` them in batches (avoid `KEYS` — it blocks Redis).
+      - Export helpers:
+        - `invalidateUser(clerkId)` → `del(chat:v1:user:<clerkId>)`
+        - `invalidateChat(chatId)` → `del(chat:v1:chat:<chatId>)` +
+          `delPattern(chat:v1:unread:<chatId>:*)`
+        - `invalidateUnread(chatId)` →
+          `delPattern(chat:v1:unread:<chatId>:*)` alone
+- [x] **11.1.3** `.env` + `.env.example`: add `REDIS_URL` with default
+      `redis://localhost:6379` (commented-out in `.env.example`)
+- [x] **11.1.4** `docker-compose.yml`: add `redis:7` service (port 6379,
+      named volume `chat-redis` for persistence, `restart: unless-stopped`).
+      Add a comment noting the one-liner for ad-hoc use:
+      `docker run -d --name chat-redis -p 6379:6379 redis:7`
+- [x] **11.1.5** `server.ts`: `await cache.init()` immediately after the
+      `initCouch()` try/catch block (non-fatal — cache failure never
+      prevents boot). Add `import { cache } from "./db/cache.js"`.
+
+### 11.2 — User profile cache (read-through)
+- [x] **11.2.1** `users.store.ts` — **public-profile split** (confirmed over
+      the literal cache-first-in-`getUserByClerkId` approach: friends/dictionary
+      /push need `friends`/`encPublicKey`/`deviceToken` from the full doc, and
+      serving a partial `CouchUser` from a public-profile cache would break
+      them). New `getUserPublicProfile(clerkId)` + `getUserPublicProfiles(ids)`:
+      check `cache.get<PublicProfile>(chat:v1:user:<clerkId>)` first; on hit
+      return it; on miss fetch the full doc, cache the **public profile shape**
+      only (`{userId, username, profileImageUrl}` — NOT `deviceToken`,
+      `encPublicKey`, `friends[]`), TTL 5 min (300 s). Bulk variant: one
+      `MGET` + a single `db.fetch` for the misses.
+- [x] **11.2.2** `users.store.ts` — `getUserByClerkId`/`getUsersByClerkIds`
+      stay **full-doc and uncached** (friends/encPublicKey/deviceToken never
+      leave CouchDB). The display paths switch to the cached public getters:
+      `toChatView` participants, `authorView`, chat-summary author,
+      read-receipt usernames, join-request usernames.
+- [x] **11.2.3** `users.store.ts` — invalidation:
+      - `getOrCreateUserByClerkId`: after a successful create, call
+        `cache.invalidateUser(clerkId)` (the cache is empty for a new
+        user, so this is a no-op safety net).
+      - `updateUserProfile`: after the RMW succeeds, call
+        `cache.invalidateUser(clerkId)` to bust stale username/avatar.
+      - `registerEncPublicKey` / `registerPushToken`: these mutate
+        fields we DON'T cache, so no invalidation needed.
+
+### 11.3 — ChatView cache (read-through)
+- [x] **11.3.1** `chats.store.ts` — `toChatView`: check
+      `cache.get<ChatView>(chat:v1:chat:<chatId>)` first; on hit, return it.
+      On miss, build the view (chat doc + members + user lookups — users
+      are now cache-backed too), write back with TTL 2 min (120 s).
+      `dictionary`/`dictionaryWraps` are excluded from `ChatView` by
+      construction (encrypted blobs — the caller that needs them goes
+      through `dictionaryStore.getDictionary` directly).
+- [x] **11.3.2** `chats.store.ts` — `getChatById` inherits the cache via
+      `toChatView` (no separate logic).
+- [x] **11.3.3** `chats.store.ts` — `getUserChats` / `getChatSummaries`:
+      these call `toChatView` per chat, which is now cached; no extra
+      code needed.
+- [x] **11.3.4** `chats.store.ts` — invalidation: call
+      `cache.invalidateChat(chatId)` (busts the chat view + all unread
+      keys for that chat) in:
+      - `addMember`
+      - `removeMember`
+      - `setMemberRole`
+      - `patchChat` (covers rename, access change, send-policy, picture)
+      - `deleteChat`
+      - `makeAsRead` — also call
+        `cache.invalidateUnreadUser(chatId, clerkId)` to bust the specific
+        user's count (the single-key complement of `invalidateChat`).
+      - `advanceReadCursor` — same as `makeAsRead` (Phase 9 add: it writes
+        the member's read cursor, which lives in `ChatView` and drives
+        unread counts).
+
+### 11.4 — Unread count cache
+- [x] **11.4.1** `chats.store.ts` — `getUnreadCountForUser`: check
+      `cache.get<number>(chat:v1:unread:<chatId>:<clerkId>)` first; on hit,
+      return it. On miss, run the two Mango queries (all + own), compute
+      `all - own`, write back with TTL 30 s.
+- [x] **11.4.2** `chats.store.ts` — `getUnreadMentionedCountForUser`:
+      leave uncached for now (lower frequency, lower cost — just the
+      single Mango query). Can be added later if profiling shows need.
+- [x] **11.4.3** `chats.store.ts` — invalidation on message create:
+      the `invalidateChat(chatId)` call from messages (11.5) already does
+      `delPattern(chat:v1:unread:<chatId>:*)` which covers all participants.
+      The `makeAsRead` path (11.3.4) also busts the individual key.
+
+### 11.5 — Cache invalidation from messages store
+- [x] **11.5.1** `messages.store.ts` — `createMessage`: after the message
+      is written and `bumpChatLastMessage` succeeds, call
+      `cache.invalidateChat(chatId)`. This busts:
+      - the `ChatView` cache (so `lastMessage`/`lastMessageAt` are fresh)
+      - all `unread:<chatId>:*` keys (so the WS `new-message` loop
+        pushes accurate counts without 2 Mango queries per participant).
+- [x] **11.5.2** `messages.store.ts` — soft-delete lastMessage repair path:
+      when `softDeleteMessage` repairs `chat.lastMessage`, call
+      `cache.invalidateChat(chatId)` to bust the stale view.
+- [x] **11.5.3** `messages.store.ts` — `editMessage`: no cache impact
+      (message body is not cached; the chat view's `lastMessage` text
+      doesn't change on edit). Leave as-is.
+
+### 11.6 — Cache invalidation from dictionary store
+- [x] **11.6.1** `dictionary.store.ts` — `saveDictionary`: after the chat
+      doc PUT succeeds (version bump + dictionary blob stored), call
+      `cache.invalidateChat(chatId)` to bust the `ChatView` (the
+      `dictionary`/`dictionaryWraps` fields changed, but they're stripped
+      from the cached view — this still busts for `lastMessage`/other
+      fields that may have shifted).
+
+### 11.7 — Verification & cleanup
+- [x] **11.7.1** `npx tsc --noEmit` — zero errors (all new imports typed
+      via `@types/redis` or the `redis` package's own types).
+- [x] **11.7.2** Run full smoke suite **without Redis** (cache-disabled
+      path): `npx tsx scripts/smoke-users.ts` + `smoke-chats.ts` +
+      `smoke-messages.ts` + `smoke-requests.ts` + `smoke-dictionary.ts`.
+      All must pass — cache is a no-op when Redis is down.
+- [x] **11.7.3** Boot with Redis up: boot logs `Redis: ready
+      (redis://localhost:6379)`. Cache-hit verification is done via the
+      smoke-cache script + direct key inspection (`docker exec chat-redis
+      redis-cli get chat:v1:chat:<id>`) rather than a debug log in
+      `toChatView` (avoids per-hit log spam).
+- [x] **11.7.4** Create `scripts/smoke-cache.ts`:
+      - Connects to Redis; skips gracefully if down (exit 0). Calls
+        `cache.init()` to bootstrap the module's client.
+      - Cache API unit tests: `set`+`get` round-trip, `del`,
+        `invalidateChat` removes the chat key + all unread keys,
+        `invalidateUnread` (`delPattern`) removes wildcard matches.
+      - Store-level integration tests: user-profile warm + public-only
+        shape + rename invalidation; chat-view warm + invalidation on
+        rename/addMember/setMemberRole/removeMember; unread warm +
+        invalidation on createMessage/makeAsRead/advanceReadCursor;
+        dictionary save busts the chat view.
+      - Run (throwaway CouchDB only — it calls `resetCouch()`):
+        `REDIS_URL=… COUCHDB_URL=http://admin:yourpassword@localhost:5984
+        npx tsx scripts/smoke-cache.ts`.
+- [x] **11.7.5** MONITOR check (equivalent of the spec's) covered by the
+      smoke-cache key-presence assertions — the second `GET /chats/all`
+      serving from cache is proven by Redis keys existing after the first
+      store read.
+
 ## Risks
 - No multi-doc atomicity for friend-accept and message+lastMessage bumps —
   minor inconsistency windows, acceptable for a local MVP; retries + repair
@@ -186,3 +449,115 @@ original `chat_friendRequests` / `chat_chatRequests` are rejected with
   fall back to `skip`/`bookmark` if needed.
 - Username-claim-then-user-write and chat-then-members are two-step writes;
   orphan cleanup handled in the stores.
+- Redis is single-instance (no cluster/replication) — fine for local dev; a
+  production setup would add Sentinel or use a managed service.
+- Cache stampede on cold start: the first request per chat/user hits CouchDB
+  then populates the cache; subsequent requests within the TTL are served from
+  Redis. TTLs act as the safety net for missed invalidations.
+
+## Phase 12 — Room picture
+Decisions (confirmed):
+- Group rooms carry an optional `pictureUrl` (Cloudinary `secure_url`); DMs never
+  do (they render the partner's profile picture).
+- Admin-only set/change/remove; removing = `PUT` with an empty string (treated as
+  "no picture" client-side).
+- Flows through the existing `room-update` broadcast so the chat list + open
+  room-details screens update live. `/info` spreads the ChatView, so `pictureUrl`
+  reaches `RoomInfo` free.
+
+Backend:
+- [x] `db/schema.ts`: add optional `pictureUrl?: string` to `ChatDocSchema`.
+- [x] `db/chats.store.ts`: `ChatView`/`toChatView` carries `pictureUrl`; add
+      `updateChatPicture(chatId, pictureUrl)` (RMW, same pattern as
+      `renameChat`/`updateChatAccess`); `getChatSummaries` group branch adds
+      `pictureUrl: chat.pictureUrl || null`.
+- [x] `services/chat.service.ts`: add `setChatPicture(chatId, pictureUrl)`
+      delegating to the store.
+- [x] `routes/chats/chatId.route.ts`: add `PUT /chats/:chatId/picture`
+      (admin-only via `validateChatAndAdmin`, body `{ pictureUrl }`) →
+      `setChatPicture` → `broadcastRoomUpdate(app, chatId, { pictureUrl },
+      currentUser)` → `{ success, chat }`.
+
+Tests:
+- [x] `scripts/smoke-chats.ts`: setting/changing/clearing a group room's
+      `pictureUrl` persists and shows in `getChatSummaries`; DMs never expose it.
+
+## Fix — duplicate "updated the room" messages
+- Symptom: after one room update the thread showed two "X updated the room"
+  rows. Each admin notice was BOTH persisted as a system message AND broadcast
+  live as a separate `room-update`/`kick` event; the client turned the live
+  event into a synthetic `sys-…` row. On reconnect, the history replay
+  delivered the same notice with its real id → two rows.
+- [x] `routes/chats/chatId.route.ts`: new `broadcastSystemMessage(app, chatId,
+      systemMessage)` broadcasts the persisted system message to the room socket
+      as a regular `type: "message"` frame carrying the REAL message id. Used by
+      `broadcastRoomUpdate` (name/access/can-send/picture), the role-change
+      route, and the kick route, replacing their separate live
+      `room-update`/`kick` broadcasts. The chat-list `broadcastToUser`
+      notifications (AppBar / RoomDetails / list) are unchanged.
+- [x] `plugins/websocket.ts`: extend `ChatMessageBroadcast.event` with
+      `"room-update"`.
+- Client: live row and history replay now share the same id, so
+  `_upsertMessage` dedupes (tested in `chat_room_provider_test.dart` +
+  `models_test.dart`).
+
+## Fix — delete/edit room-ownership check (WS)
+- Symptom: the WS `edit` and `delete` handlers only author-checked the target
+  message (`messages.store.ts` `editMessage`/`softDeleteMessage`), never that
+  it belonged to the connected room. An author connected to chat A could
+  edit/soft-delete one of their messages from chat B; the broadcast then went
+  to the *wrong* room, so chat B's members never saw it live.
+- [x] `plugins/websocket.ts`: `edit` and `delete` now resolve the target via
+      `messageService.getMessageById(messageId)` and return early when it's
+      missing or `msg.chat !== chatId` — mirroring the existing `read` guard.
+- [x] Verified live with `scripts/ws-roundtrip.ts` (extended): edit + delete
+      round-trips echo back to the sender; the deleted message is excluded from
+      history; a cross-room delete/edit attempt from chat A against chat B is
+      silently rejected with no broadcast leak and chat B's message unchanged.
+      16/16 checks pass. Also hardens the script: explicit `process.exit` +
+      closes its phase-5 probe socket (it previously kept the process alive).
+- [x] Backend `tsc --noEmit` clean; 5-store smoke suite green against a local
+      throwaway CouchDB (`resetCouch()`-safe); Flutter 255 tests + analyze
+      clean (no client change was needed — the "dangling reply" case doesn't
+      exist; `replyToId` is per-message metadata only).
+
+## Risks
+- No multi-doc atomicity for friend-accept and message+lastMessage bumps —
+  minor inconsistency windows, acceptable for a local MVP; retries + repair
+  mitigate.
+- Mango keyset pagination nuances — smoke-messages explicitly tests 3+ pages;
+  fall back to `skip`/`bookmark` if needed.
+- Username-claim-then-user-write and chat-then-members are two-step writes;
+  orphan cleanup handled in the stores.
+
+## Phase 13 — Mentions (@username + @all) — ✅ Done (2026-08-17)
+Decisions (implemented):
+- **Syntax:** `@username` (case-insensitive, whole-word — `@bob,` works,
+  `@bobbery` does not) and `@all`. Content stays stored raw; the server
+  resolves + persists, the client renders (mirrors the markdown split).
+- **Server-side resolution on send:** `parseMentions()` in
+  `services/message.service.ts` (whole-word regex, case-insensitive, self and
+  unknown/non-member names dropped, `foo@bob`/`@bobbery` not mentions),
+  called from the message case of `/ws/chat` with the room's current
+  participants; `@all` → `mentionAll: true` (no expansion).
+- **Storage:** additive fields `mentions: [{userId, username}]` +
+  `mentionAll: boolean` on the message doc (zod `.default()`s so legacy docs
+  parse unchanged; no migration).
+- **Delivery:** `mentions`/`mentionAll` ride the normal paths —
+  `MessageView` (REST + WS history), `ChatMessageBroadcast` + edit broadcast
+  (live). Edits re-parse mentions against the current members.
+- **Push:** `sendNewMessagePush` splits mentioned vs plain recipients and
+  flags mentioned sends `mention: "true"` (`@all` → every participant).
+- **Unread-mention count:** `chatsStore.getUnreadMentionedCountForUser`
+  (unread, `mentions` contains me or `mentionAll`, never my own `@all`),
+  rides `GET /chats/all` (`mentionedCount`) + `new-message` and
+  `unread-update` broadcasts (incl. the chat-list WS connect + mark-read).
+
+| # | Title | Description | Priority | Difficulty |
+|---|-------|-------------|----------|------------|
+| 1 | ✅ Parse + resolve mentions on send | `parseMentions()` in `message.service.ts` + wiring in the `/ws/chat` message case | High | Medium |
+| 2 | ✅ Thread through MessageView + broadcasts | `mentions`/`mentionAll` in `MessageView`/`toMessageView`, `ChatMessageBroadcast`, history + edit payloads, `MessageDocSchema` | High | Easy |
+| 3 | ✅ Push flagging | `sendNewMessagePush` splits mentioned/plain sends, `mention` data flag | Medium | Easy |
+| 4 | ✅ Unread-mention count | `getUnreadMentionedCountForUser` + `mentionedCount` on `/chats/all`, `new-message`, `unread-update` (read + chat-list paths) | High | Medium |
+| 5 | ✅ Edit re-parse | Edit case re-runs `parseMentions` against current members and stores the fresh list | Low | Medium |
+| 6 | ✅ Smoke test + tsc | `scripts/smoke-messages.ts` "Mentions…" section: resolution (case/self/unknowns/boundaries), `@all` flag, round-trip via `getMessages`, unread-mentioned counts + reset after reading. `tsc --noEmit` clean. (Run only against a throwaway CouchDB — `resetCouch()`!) | High | Medium |

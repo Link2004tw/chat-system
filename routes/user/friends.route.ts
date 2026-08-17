@@ -59,53 +59,43 @@ export default async function friendRoutes(app: FastifyInstance) {
     }
   });
 
-  app.get(
-    "/count",
-    { preHandler: requireAuthAndAttachUser },
-    async (req, reply) => {
-      try {
-        const userId = (req as AuthenticatedRequest).userId;
-        const friendCount = await requestsStore.getFriendCount(userId);
-        return { friendCount: friendCount || 0 };
-      } catch (err) {
-        req.log.error(err);
-        return reply.code(500).send({ error: "Failed to fetch friend count" });
-      }
-    },
-  );
+  app.get("/count", { preHandler: requireAuthAndAttachUser }, async (req, reply) => {
+    try {
+      const userId = (req as AuthenticatedRequest).userId;
+      const friendCount = await requestsStore.getFriendCount(userId);
+      return { friendCount: friendCount || 0 };
+    } catch (err) {
+      req.log.error(err);
+      return reply.code(500).send({ error: "Failed to fetch friend count" });
+    }
+  });
 
   // friend profile by clerkId
-  app.get(
-    "/:clerkId",
-    { preHandler: requireAuthAndAttachUser },
-    async (req, reply) => {
-      try {
-        const userId = (req as AuthenticatedRequest).userId;
-        const targetClerkId = (req.params as { clerkId: string }).clerkId;
+  app.get("/:clerkId", { preHandler: requireAuthAndAttachUser }, async (req, reply) => {
+    try {
+      const userId = (req as AuthenticatedRequest).userId;
+      const targetClerkId = (req.params as { clerkId: string }).clerkId;
 
-        const me = await usersStore.getUserByClerkId(userId);
-        if (!me) {
-          console.log("User not found for clerkId:", userId);
-          return reply.code(404).send({ error: "User not found" });
-        }
-        const friend = await usersStore.getUserByClerkId(targetClerkId);
-        if (!friend) {
-          console.log("Friend not found for clerkId:", targetClerkId);
-          return reply.code(404).send({ error: "Friend not found" });
-        }
-        const isFriend = me.friends.includes(targetClerkId);
-        if (!isFriend) {
-          return reply.code(403).send({ error: "Not friends with this user" });
-        }
-        return friend;
-      } catch (err) {
-        req.log.error(err);
-        return reply
-          .code(500)
-          .send({ error: "Failed to fetch friend profile" });
+      const me = await usersStore.getUserByClerkId(userId);
+      if (!me) {
+        console.log("User not found for clerkId:", userId);
+        return reply.code(404).send({ error: "User not found" });
       }
-    },
-  );
+      const friend = await usersStore.getUserByClerkId(targetClerkId);
+      if (!friend) {
+        console.log("Friend not found for clerkId:", targetClerkId);
+        return reply.code(404).send({ error: "Friend not found" });
+      }
+      const isFriend = me.friends.includes(targetClerkId);
+      if (!isFriend) {
+        return reply.code(403).send({ error: "Not friends with this user" });
+      }
+      return friend;
+    } catch (err) {
+      req.log.error(err);
+      return reply.code(500).send({ error: "Failed to fetch friend profile" });
+    }
+  });
 
   // ────────────────────────────────────────────────
   // 2. POST /friends → Send friend request
@@ -127,11 +117,7 @@ export default async function friendRoutes(app: FastifyInstance) {
       }
 
       try {
-        const result = await requestsStore.sendFriendRequest(
-          req.userId!,
-          targetClerkId,
-          message,
-        );
+        const result = await requestsStore.sendFriendRequest(req.userId!, targetClerkId, message);
         return reply.status(201).send(result);
       } catch (err) {
         const mapped = requestErrorHttp(err, reply);
@@ -225,10 +211,7 @@ export default async function friendRoutes(app: FastifyInstance) {
   app.delete<{ Params: { friendClerkId: string } }>(
     "/:friendClerkId",
     { preHandler: requireAuthAndAttachUser },
-    async (
-      req: FastifyRequest<{ Params: { friendClerkId: string } }>,
-      reply,
-    ) => {
+    async (req: FastifyRequest<{ Params: { friendClerkId: string } }>, reply) => {
       const { friendClerkId } = req.params;
       try {
         await requestsStore.removeFriend(req.userId!, friendClerkId);

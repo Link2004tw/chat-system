@@ -50,6 +50,9 @@ export interface NewMessagePushInput {
   senderClerkId: string;
   senderName: string;
   content: string; // decrypted message text (or "📷 Photo" for media)
+  /** Users this message mentions (from `@name` / `@all`); they get a
+   * `mention: "true"` data flag so clients can special-case the alert. */
+  mentionedClerkIds?: string[];
 }
 
 /**
@@ -60,10 +63,7 @@ export interface NewMessagePushInput {
  * Silent no-op when Firebase isn't configured, no recipients have tokens,
  * or the send fails — push must never break the message flow.
  */
-export async function sendNewMessagePush(
-  input: NewMessagePushInput,
-  recipientClerkIds: string[],
-) {
+export async function sendNewMessagePush(input: NewMessagePushInput, recipientClerkIds: string[]) {
   const firebaseApp = app();
   if (!firebaseApp) return;
 
@@ -71,25 +71,34 @@ export async function sendNewMessagePush(
     const others = recipientClerkIds.filter((id) => id !== input.senderClerkId);
     if (others.length === 0) return;
 
-    const tokens = await usersStore.getPushTokens(others);
-    if (tokens.length === 0) return;
-
-    const response = await getMessaging(firebaseApp).sendEachForMulticast({
-      notification: {
-        title: input.chatName || "New message",
-        body: `${input.senderName}: ${input.content}`,
-      },
-      data: {
-        chatId: input.chatId,
-        type: "new-message",
-      },
-      tokens,
-    });
-    if (response.failureCount > 0) {
-      console.warn(
-        `[push] ${response.failureCount}/${response.successCount + response.failureCount} sends failed`,
-      );
-    }
+    const mentioned = new Set(input.mentionedClerkIds ?? []);
+    const [mentionedIds, plainIds] = others.reduce<[string[], string[]]>(
+      ([m, p], id) => (mentioned.has(id) ? [[...m, id], p] : [m, [...p, id]]),
+      [[], []],
+    );
+    const send = async (ids: string[], mentionFlag: boolean) => {
+      if (ids.length === 0) return;
+      const tokens = await usersStore.getPushTokens(ids);
+      if (tokens.length === 0) return;
+      const response = await getMessaging(firebaseApp).sendEachForMulticast({
+        notification: {
+          title: input.chatName || "New message",
+          body: `${input.senderName}: ${input.content}`,
+        },
+        data: {
+          chatId: input.chatId,
+          type: "new-message",
+          mention: String(mentionFlag),
+        },
+        tokens,
+      });
+      if (response.failureCount > 0) {
+        console.warn(
+          `[push] ${response.failureCount}/${response.successCount + response.failureCount} sends failed`,
+        );
+      }
+    };
+    await Promise.all([send(mentionedIds, true), send(plainIds, false)]);
   } catch (err) {
     console.error("[push] send failed:", err);
   }

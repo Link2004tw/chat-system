@@ -14,7 +14,7 @@ export async function uploadToCloudinary(
     folder?: string;
     public_id?: string;
     resource_type?: "image" | "video" | "raw" | "auto";
-  } = {}
+  } = {},
 ): Promise<CloudinaryUploadResult> {
   const { folder = "chat", resource_type = "auto" } = options;
 
@@ -29,7 +29,7 @@ export async function uploadToCloudinary(
         if (error) return reject(error);
         if (!result?.secure_url) return reject(new Error("No secure_url"));
         resolve({ url: result.secure_url, public_id: result.public_id });
-      }
+      },
     );
 
     streamifier.createReadStream(buffer).pipe(uploadStream);

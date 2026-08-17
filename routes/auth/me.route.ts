@@ -1,28 +1,3 @@
-// // src/routes/auth/me.route.ts
-// import type { FastifyPluginAsync } from 'fastify';
-// import { getOrCreateUser } from '../../services/user.service.js';
-
-// const meRoute: FastifyPluginAsync = async (fastify) => {
-//     fastify.get('/me', {
-//         preHandler: fastify.requireAuth, // Our auth hook from clerk plugin
-//     }, async (request) => {
-//         const { userId } = fastify.getAuth(request);
-
-//         // Sync/create local user
-//         const localUser = await getOrCreateUser(fastify, userId);
-
-//         return {
-//             id: localUser._id,
-//             clerkId: localUser.clerkId,
-//             email: localUser.email,
-//             username: localUser.username,
-//             profileImageUrl: localUser.profileImageUrl,
-//         };
-//     });
-// };
-
-// export default meRoute;
-
 // src/routes/auth/me.route.ts
 import type { FastifyPluginAsync } from "fastify";
 import { getAuth } from "@clerk/fastify"; // Import directly
@@ -68,7 +43,7 @@ const meRoute: FastifyPluginAsync = async (fastify) => {
           error: "Internal server error",
         });
       }
-    }
+    },
   );
 };
 

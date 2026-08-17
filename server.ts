@@ -1,26 +1,30 @@
 import "dotenv/config"; // Load env vars before anything else!
-// Updated to use @fastify/swagger for Fastify v5 compatibility
+import dns from "dns";
 import type { FastifyError } from "fastify";
 import fastify from "fastify";
 import fastifySwagger from "@fastify/swagger";
 import fastifySwaggerUi from "@fastify/swagger-ui";
 import fastifySensible from "@fastify/sensible";
-import clerkAuthPlugin from "./plugins/clerk.js"; // ← our new plugin
+import websocket from "@fastify/websocket";
+import clerkAuthPlugin from "./plugins/clerk.js";
 import clerkRelayPlugin from "./plugins/clerk-relay.js";
-import routes from "./routes/index.js";
-import { ChatService } from "./services/chat.service.js";
-import { MessageService } from "./services/message.service.js";
-import { WebSocket } from "ws";
-import { initCouch } from "./db/couch.js";
+import realtimePlugin from "./plugins/realtime.js";
+import websocketChatListPlugin from "./plugins/websocketChats-update.js";
 import websocketChatPlugin from "./plugins/websocket.js";
-const app = fastify({ logger: true }); //true
+import routes from "./routes/index.js";
+import { initCouch } from "./db/couch.js";
+import * as cache from "./db/cache.js";
+import { broadcastToChat } from "./utils/broadcast.js";
+
+dns.setDefaultResultOrder("ipv4first");
+
+const app = fastify({ logger: true });
+
+// Real-time infrastructure (userListClients + broadcastToUser) first so
+// routes and WS plugins can use it.
+await app.register(realtimePlugin);
 await app.register(clerkAuthPlugin);
 await app.register(fastifySensible);
-import dns from "dns";
-import websocket from "@fastify/websocket";
-
-import websocketChatListPlugin from "./plugins/websocketChats-update.js";
-dns.setDefaultResultOrder("ipv4first");
 
 app.register(fastifySwagger, {
   openapi: {
@@ -31,26 +35,7 @@ app.register(fastifySwagger, {
     },
   },
 });
-const userListClients = new Map<string, Set<WebSocket>>();
 
-app.decorate("userListClients", userListClients);
-app.decorate("broadcastToUser", (userId: string, payload: any) => {
-  const json = JSON.stringify(payload);
-  const clients = userListClients.get(userId);
-
-  if (clients) {
-    for (const client of clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        console.log("Sending WebSocket message to user:", userId, payload);
-        client.send(json);
-      } else {
-        console.log("WebSocket not open for user:", userId);
-      }
-    }
-  }
-});
-
-import { broadcastToChat } from "./utils/broadcast.js";
 app.decorate("broadcastToChat", broadcastToChat);
 
 await app.register(websocket);
@@ -97,8 +82,10 @@ try {
   );
   process.exit(1);
 }
-app.decorate("chatService", new ChatService());
-app.decorate("messageService", new MessageService());
+// Optional Redis cache — non-fatal (see db/cache.ts). CouchDB stays the sole
+// source of truth; the cache is a read-through layer with explicit
+// invalidation + TTL safety nets.
+await cache.init();
 await app.register(import("@fastify/multipart"), {
   limits: {
     fileSize: 10 * 1024 * 1024,

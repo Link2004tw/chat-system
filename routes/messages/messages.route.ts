@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
 import { chatsStore } from "../../db/chats.store.js";
+import { messagesStore } from "../../db/messages.store.js";
 
 interface SendMessageBody {
   content: string;
@@ -12,9 +13,7 @@ interface EditMessageBody {
 
 export default async function messagesRoutes(app: FastifyInstance) {
   const getCurrentUserId = async (request: any) => {
-    //console.log("in get currUser", request.auth);
     const userId = request.auth.userId;
-    //console.log(userId);
     if (!userId) throw app.httpErrors.unauthorized("Authentication required");
     return userId;
   };
@@ -33,9 +32,7 @@ export default async function messagesRoutes(app: FastifyInstance) {
     const limit = rawLimit ? parseInt(rawLimit) : 50;
 
     if (isNaN(limit) || limit < 1 || limit > 100) {
-      throw app.httpErrors.badRequest(
-        "Limit must be a number between 1 and 100",
-      );
+      throw app.httpErrors.badRequest("Limit must be a number between 1 and 100");
     }
 
     const before = request.query.before;
@@ -49,32 +46,26 @@ export default async function messagesRoutes(app: FastifyInstance) {
     }
 
     // Check if user is already a participant
-    const participantExists = chat.participants.some(
-      (p) => p.user.userId === user.userId,
-    );
+    const participantExists = chat.participants.some((p) => p.user.userId === user.userId);
 
     if (!participantExists) {
       if (chat.access !== "public") {
         throw app.httpErrors.forbidden("You are not a member of this chat");
       }
       // Add user as a member if not already in chat
-      await request.server.chatService.joinChat(chatId, user.userId);
+      await chatsStore.addMember(chatId, user.userId, "member");
     }
 
-    const roomName = await request.server.chatService.getRoomName(
-      chatId,
-      clerkUserId,
-    );
+    const roomName = await chatsStore.getRoomName(chatId, clerkUserId);
 
     // 4. Fetch messages using your MessageService (hiding messages the
     //    caller deleted for themselves).
-    const { messages, hasMore, nextCursor } =
-      await request.server.messageService.getMessages(
-        chatId,
-        limit,
-        before,
-        clerkUserId,
-      );
+    const { messages, hasMore, nextCursor } = await messagesStore.getMessages(
+      chatId,
+      limit,
+      before,
+      clerkUserId,
+    );
 
     // 5. Return messages in chronological order
     return {
@@ -87,25 +78,19 @@ export default async function messagesRoutes(app: FastifyInstance) {
     };
   });
 
-  app.post<{ Params: { chatId: string }; Body: SendMessageBody }>(
-    "/",
-    async (request, reply) => {
-      const clerkUserId = await getCurrentUserId(request);
-      const { chatId } = request.params;
-      const { content } = request.body;
+  app.post<{ Params: { chatId: string }; Body: SendMessageBody }>("/", async (request, reply) => {
+    const clerkUserId = await getCurrentUserId(request);
+    const { chatId } = request.params;
+    const { content } = request.body;
 
-      const message = await request.server.messageService.createMessage({
-        content,
-        chatId,
-        clerkUserId,
-      });
+    const message = await messagesStore.createMessage({
+      content,
+      chatId,
+      clerkUserId,
+    });
 
-      // Optional: Broadcast via WebSocket here if you want REST to trigger real-time
-      // request.server.websocketServer?.publish('chat:' + chatId, { type: 'new_message', message });
-
-      return reply.status(201).send(message);
-    },
-  );
+    return reply.status(201).send(message);
+  });
 
   app.patch<{
     Params: { chatId: string; messageId: string };
@@ -115,7 +100,7 @@ export default async function messagesRoutes(app: FastifyInstance) {
     const { messageId } = request.params;
     const { content } = request.body;
 
-    const updatedMessage = await request.server.messageService.editMessage({
+    const updatedMessage = await messagesStore.editMessage({
       messageId,
       newContent: content,
       clerkUserId,
@@ -129,7 +114,7 @@ export default async function messagesRoutes(app: FastifyInstance) {
       const clerkUserId = await getCurrentUserId(request);
       const { messageId } = request.params;
 
-      const result = await request.server.messageService.deleteMessage({
+      const result = await messagesStore.deleteMessage({
         messageId,
         clerkUserId,
       });
@@ -144,7 +129,7 @@ export default async function messagesRoutes(app: FastifyInstance) {
       const clerkUserId = await getCurrentUserId(request);
       const { messageId } = request.params;
 
-      const result = await request.server.messageService.markDeletedForUser({
+      const result = await messagesStore.markDeletedForUser({
         messageId,
         clerkUserId,
       });

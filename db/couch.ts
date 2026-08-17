@@ -38,9 +38,7 @@ const COUCH_INDEXES: Record<string, { name: string; fields: string[] }[]> = {
     { name: "by-to-status", fields: ["to", "status"] },
     { name: "by-from-status", fields: ["from", "status"] },
   ],
-  chat_chatrequests: [
-    { name: "by-chat-status", fields: ["chatId", "status", "createdAt"] },
-  ],
+  chat_chatrequests: [{ name: "by-chat-status", fields: ["chatId", "status", "createdAt"] }],
 };
 
 /** Whether `COUCHDB_URL` is configured. */
@@ -74,8 +72,7 @@ async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
     } catch (err) {
       lastErr = err;
       if (!isRetryable(err) || attempt === RETRY_ATTEMPTS - 1) throw err;
-      const delay =
-        RETRY_BASE_DELAY_MS * 2 ** attempt + Math.random() * 100;
+      const delay = RETRY_BASE_DELAY_MS * 2 ** attempt + Math.random() * 100;
       console.warn(
         `[couch] network error, retrying in ${Math.round(delay)}ms ` +
           `(${attempt + 2}/${RETRY_ATTEMPTS}): ${err instanceof Error ? err.message : err}`,

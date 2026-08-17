@@ -19,5 +19,12 @@ services:
       - chat-couchdb:/opt/couchdb/data
     restart: unless-stopped
 
+  redis:
+    image: redis:7
+    container_name: chat-redis
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+
 volumes:
   chat-couchdb:

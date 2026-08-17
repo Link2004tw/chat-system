@@ -11,11 +11,9 @@
 // in one PUT, so concurrent saves can't clobber each other.
 
 import { couch } from "./couch.js";
-import type {
-  DictionaryPayload,
-  DictionaryWrap,
-  StoredDictionary,
-} from "./schema.js";
+import * as cache from "./cache.js";
+import { isConflict } from "./db-util.js";
+import type { DictionaryPayload, DictionaryWrap, StoredDictionary } from "./schema.js";
 import { ChatDocSchema, MemberDocSchema, isNotFound, parseDoc } from "./schema.js";
 import { chatsStore } from "./chats.store.js";
 import { usersStore } from "./users.store.js";
@@ -51,11 +49,6 @@ const MEMBERS = "chat_members";
 const chats = () => couch().db.use(CHATS);
 const members = () => couch().db.use(MEMBERS);
 
-function isConflict(err: unknown): boolean {
-  const e = err as { statusCode?: number; error?: string };
-  return e?.statusCode === 409 || e?.error === "conflict";
-}
-
 function validatePayload(payload: DictionaryPayload): void {
   if (!payload || typeof payload.ciphertext !== "string") {
     throw new Error("Dictionary payload is required");
@@ -63,11 +56,7 @@ function validatePayload(payload: DictionaryPayload): void {
   if (payload.ciphertext.length > MAX_DICTIONARY_BLOB) {
     throw new Error("Dictionary payload too large");
   }
-  if (
-    !payload.version ||
-    !Number.isInteger(payload.version) ||
-    payload.version < 1
-  ) {
+  if (!payload.version || !Number.isInteger(payload.version) || payload.version < 1) {
     throw new Error("dictionary.version must be a positive integer");
   }
   if (!Array.isArray(payload.wraps) || payload.wraps.length > MAX_WRAPS) {
@@ -94,126 +83,125 @@ function validatePayload(payload: DictionaryPayload): void {
  * with their registered device keys so clients can wrap the chat key.
  */
 export class DictionaryStore {
-  async getDictionary(
-  chatId: string,
-  clerkUserId: string,
-): Promise<DictionaryContext> {
-  const chat = await chatsStore.getChatById(chatId);
-  if (!chat) throw new Error("Chat not found");
-  if (!chatsStore.isUserInChat(chat, clerkUserId)) {
-    throw new Error("You are not a member of this chat");
-  }
+  async getDictionary(chatId: string, clerkUserId: string): Promise<DictionaryContext> {
+    const chat = await chatsStore.getChatById(chatId);
+    if (!chat) throw new Error("Chat not found");
+    if (!chatsStore.isUserInChat(chat, clerkUserId)) {
+      throw new Error("You are not a member of this chat");
+    }
 
-  // Members via `_all_docs` range scan on the `chatId:` doc-id prefix.
-  const memberRes = await members().list({
-    startkey: `${chatId}:`,
-    endkey: `${chatId}:\ufff0`,
-    include_docs: true,
-  });
-  const participants: DictionaryContext["participants"] = [];
-  for (const row of memberRes.rows) {
-    if (!row.doc) continue;
-    const userId = parseDoc(MemberDocSchema, row.doc, MEMBERS, row.id).userId;
-    const user = await usersStore.getUserByClerkId(userId);
-    participants.push({
-      userId,
-      clerkId: userId,
-      username: user?.username ?? "",
-      encPublicKey: user?.encPublicKey ?? "",
-      encPublicKeyVersion: user?.encPublicKeyVersion ?? 0,
+    // Members via `_all_docs` range scan on the `chatId:` doc-id prefix.
+    const memberRes = await members().list({
+      startkey: `${chatId}:`,
+      endkey: `${chatId}:\ufff0`,
+      include_docs: true,
     });
-  }
+    const participants: DictionaryContext["participants"] = [];
+    for (const row of memberRes.rows) {
+      if (!row.doc) continue;
+      const userId = parseDoc(MemberDocSchema, row.doc, MEMBERS, row.id).userId;
+      const user = await usersStore.getUserByClerkId(userId);
+      participants.push({
+        userId,
+        clerkId: userId,
+        username: user?.username ?? "",
+        encPublicKey: user?.encPublicKey ?? "",
+        encPublicKeyVersion: user?.encPublicKeyVersion ?? 0,
+      });
+    }
 
-  const chatDoc = await chats()
-    .get(chatId)
-    .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
-  if (!chatDoc) return { dictionary: null, participants };
-  const d = parseDoc(ChatDocSchema, chatDoc, CHATS, chatId);
-  const dict = d.dictionary;
-  if (!dict) return { dictionary: null, participants };
-
-  const wraps = ((d.dictionaryWraps ?? []) as DictionaryWrap[]).map((w) => ({
-    userId: w.userId,
-    deviceKeyVersion: w.deviceKeyVersion,
-    encKey: w.encKey,
-    iv: w.iv,
-    authTag: w.authTag,
-    wrapPub: w.wrapPub,
-  }));
-
-  return {
-    dictionary: {
-      ciphertext: dict.ciphertext,
-      iv: dict.iv,
-      authTag: dict.authTag,
-      version: dict.version,
-      wraps,
-    },
-    participants,
-  };
-}
-
-/**
- * Stores a fully self-contained dictionary payload. Any member may save;
- * the version must strictly increase — checked inside the same RMW that
- * writes the chat doc (version check + PUT with `_rev`), with conflict
- * retry so concurrent saves can't clobber each other.
- */
-  async saveDictionary(
-  chatId: string,
-  clerkUserId: string,
-  payload: DictionaryPayload,
-): Promise<{ version: number }> {
-  validatePayload(payload);
-
-  const chat = await chatsStore.getChatById(chatId);
-  if (!chat) throw new Error("Chat not found");
-  if (!chatsStore.isUserInChat(chat, clerkUserId)) {
-    throw new Error("You are not a member of this chat");
-  }
-
-  const dictionary: StoredDictionary = {
-    ciphertext: payload.ciphertext,
-    iv: payload.iv,
-    authTag: payload.authTag,
-    version: payload.version,
-  };
-  const dictionaryWraps = payload.wraps.map((w) => ({
-    userId: w.userId,
-    deviceKeyVersion: w.deviceKeyVersion,
-    encKey: w.encKey,
-    iv: w.iv,
-    authTag: w.authTag,
-    wrapPub: w.wrapPub,
-  }));
-
-  for (let attempt = 0; attempt < 3; attempt++) {
     const chatDoc = await chats()
       .get(chatId)
       .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
-    if (!chatDoc) throw new Error("Chat not found");
-    const r = parseDoc(ChatDocSchema, chatDoc, CHATS, chatId);
-    const storedVersion = r.dictionary?.version ?? 0;
-    if (payload.version <= storedVersion) {
-      throw new Error("dictionary.version must be newer than the stored one");
-    }
-    try {
-      await chats().insert(
-        {
-          ...r,
-          dictionary,
-          dictionaryWraps,
-          updatedAt: new Date().toISOString(),
-        } as Record<string, unknown>,
-        chatId,
-      );
-      return { version: payload.version };
-    } catch (err) {
-      if (!isConflict(err)) throw err;
-      // Concurrent save won — re-read and re-check the version.
-    }
+    if (!chatDoc) return { dictionary: null, participants };
+    const d = parseDoc(ChatDocSchema, chatDoc, CHATS, chatId);
+    const dict = d.dictionary;
+    if (!dict) return { dictionary: null, participants };
+
+    const wraps = ((d.dictionaryWraps ?? []) as DictionaryWrap[]).map((w) => ({
+      userId: w.userId,
+      deviceKeyVersion: w.deviceKeyVersion,
+      encKey: w.encKey,
+      iv: w.iv,
+      authTag: w.authTag,
+      wrapPub: w.wrapPub,
+    }));
+
+    return {
+      dictionary: {
+        ciphertext: dict.ciphertext,
+        iv: dict.iv,
+        authTag: dict.authTag,
+        version: dict.version,
+        wraps,
+      },
+      participants,
+    };
   }
-  throw new Error(`Could not save dictionary for chat ${chatId}: too many conflicts`);
+
+  /**
+   * Stores a fully self-contained dictionary payload. Any member may save;
+   * the version must strictly increase — checked inside the same RMW that
+   * writes the chat doc (version check + PUT with `_rev`), with conflict
+   * retry so concurrent saves can't clobber each other.
+   */
+  async saveDictionary(
+    chatId: string,
+    clerkUserId: string,
+    payload: DictionaryPayload,
+  ): Promise<{ version: number }> {
+    validatePayload(payload);
+
+    const chat = await chatsStore.getChatById(chatId);
+    if (!chat) throw new Error("Chat not found");
+    if (!chatsStore.isUserInChat(chat, clerkUserId)) {
+      throw new Error("You are not a member of this chat");
+    }
+
+    const dictionary: StoredDictionary = {
+      ciphertext: payload.ciphertext,
+      iv: payload.iv,
+      authTag: payload.authTag,
+      version: payload.version,
+    };
+    const dictionaryWraps = payload.wraps.map((w) => ({
+      userId: w.userId,
+      deviceKeyVersion: w.deviceKeyVersion,
+      encKey: w.encKey,
+      iv: w.iv,
+      authTag: w.authTag,
+      wrapPub: w.wrapPub,
+    }));
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const chatDoc = await chats()
+        .get(chatId)
+        .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+      if (!chatDoc) throw new Error("Chat not found");
+      const r = parseDoc(ChatDocSchema, chatDoc, CHATS, chatId);
+      const storedVersion = r.dictionary?.version ?? 0;
+      if (payload.version <= storedVersion) {
+        throw new Error("dictionary.version must be newer than the stored one");
+      }
+      try {
+        await chats().insert(
+          {
+            ...r,
+            dictionary,
+            dictionaryWraps,
+            updatedAt: new Date().toISOString(),
+          } as Record<string, unknown>,
+          chatId,
+        );
+        // The dictionary lives on the chat doc (updatedAt changed too).
+        await cache.invalidateChat(chatId);
+        return { version: payload.version };
+      } catch (err) {
+        if (!isConflict(err)) throw err;
+        // Concurrent save won — re-read and re-check the version.
+      }
+    }
+    throw new Error(`Could not save dictionary for chat ${chatId}: too many conflicts`);
   }
 }
 

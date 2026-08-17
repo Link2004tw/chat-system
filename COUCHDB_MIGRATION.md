@@ -116,6 +116,31 @@ Mango indexes (created idempotently in `initCouch()`):
 |---|---|---|
 | `COUCHDB_URL` | `http://admin:yourpassword@localhost:5984` | a reachable CouchDB URL |
 | `FIREBASE_PROJECT_ID` / `FIREBASE_CLIENT_EMAIL` / `FIREBASE_PRIVATE_KEY` | unset (push off) | set (FCM push only) |
+| `REDIS_URL` | `redis://localhost:6379` (optional — unset = caching disabled) | a reachable Redis URL (optional) |
+
+## Redis cache (Phase 11)
+
+An optional read-through Redis cache sits in front of CouchDB (see
+`backend/tasks.md` Phase 11 and `db/cache.ts`). Redis is **not** a datastore —
+CouchDB remains the sole source of truth; the cache holds only:
+- user **public profiles** (`{userId, username, profileImageUrl}`, TTL 5 min)
+- **chat views** (`ChatView` — dictionary/dictionaryWraps never cached, TTL 2 min)
+- **unread counts** (TTL 30 s)
+
+Explicit invalidation is wired into every mutation (membership, chat patch,
+message create/delete, read cursors, dictionary save) and TTLs are the safety
+net. Every cache op is guarded — if Redis is down or `REDIS_URL` unset, the
+app behaves exactly as before (boot never fails, no request errors).
+
+One-liner for the already-running local setup:
+
+    docker run -d --name chat-redis -p 6379:6379 redis:7
+
+Verify with `scripts/smoke-cache.ts` (throws-away CouchDB only):
+
+    REDIS_URL=redis://localhost:6379 \
+    COUCHDB_URL=http://admin:yourpassword@localhost:5984 \
+    npx tsx scripts/smoke-cache.ts
 
 ## Risks
 

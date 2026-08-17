@@ -3,14 +3,10 @@ import type { FastifyPluginAsync } from "fastify";
 import { WebSocket } from "ws";
 import { getOrCreateUserById } from "../services/user.service.js";
 import { verifyToken } from "@clerk/fastify";
-import { ChatService } from "../services/chat.service.js";
+import { chatsStore } from "../db/chats.store.js";
 
 export type ChatListBroadcast =
-  | NewMessageNotification
-  | UnreadCountUpdate
-  | ChatUpdated
-  | ChatDeleted
-  | SystemMessagePayload;
+  NewMessageNotification | UnreadCountUpdate | ChatUpdated | ChatDeleted | SystemMessagePayload;
 
 interface NewMessageNotification {
   type: "new-message";
@@ -18,7 +14,7 @@ interface NewMessageNotification {
   lastMessage: {
     content: string;
     caption?: string;
-    contentType: "text" | "image" | "file" | "video" | "system";
+    contentType: "text" | "image" | "file" | "video" | "audio" | "system";
     event?: "join" | "leave" | "kick" | "invite";
     author: {
       _id: string;
@@ -27,12 +23,14 @@ interface NewMessageNotification {
     createdAt: number;
   };
   unreadCount: number;
+  mentionedCount?: number;
 }
 
 interface UnreadCountUpdate {
   type: "unread-update";
   chatId: string;
   unreadCount: number;
+  mentionedCount?: number;
 }
 
 interface ChatUpdated {
@@ -117,21 +115,20 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
       );
 
       // Optional: Send initial unread counts for all chats
-      const chatService = new ChatService();
-      const userChats = await chatService.getUserChats(user.userId);
+      const userChats = await chatsStore.getUserChats(user.userId);
 
       for (const chat of userChats) {
-        // You'll need to implement getUnreadCount in your ChatService
-        const unreadCount = await chatService.getUnreadCountForUser(
-          chat._id.toString(),
-          user.userId,
-        );
+        const [unreadCount, mentionedCount] = await Promise.all([
+          chatsStore.getUnreadCountForUser(chat._id.toString(), user.userId),
+          chatsStore.getUnreadMentionedCountForUser(chat._id.toString(), user.userId),
+        ]);
 
         socket.send(
           JSON.stringify({
             type: "unread-update",
             chatId: chat._id.toString(),
             unreadCount,
+            mentionedCount,
           } satisfies ChatListBroadcast),
         );
       }
@@ -146,13 +143,13 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
 
           if (data.type === "mark-read") {
             // Mark chat as read for this user
-            // await chatService.markChatAsRead(data.chatId, user._id);
-            await chatService.makeAsRead(data.chatId, user.userId);
+            await chatsStore.makeAsRead(data.chatId, user.userId);
             socket.send(
               JSON.stringify({
                 type: "unread-update",
                 chatId: data.chatId,
                 unreadCount: 0,
+                mentionedCount: 0,
               } satisfies ChatListBroadcast),
             );
           }

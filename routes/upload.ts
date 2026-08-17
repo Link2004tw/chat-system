@@ -18,16 +18,12 @@ export async function uploadRoutes(fastify: FastifyInstance) {
     const data = await request.file();
 
     if (!data) {
-      return reply
-        .code(400)
-        .send({ success: false, error: "No file provided" });
+      return reply.code(400).send({ success: false, error: "No file provided" });
     }
 
     // Basic validations
     if (data.file.truncated) {
-      return reply
-        .code(413)
-        .send({ success: false, error: "File too large (max 10MB)" });
+      return reply.code(413).send({ success: false, error: "File too large (max 10MB)" });
     }
 
     try {
@@ -43,7 +39,7 @@ export async function uploadRoutes(fastify: FastifyInstance) {
           (error, result) => {
             if (error) reject(error);
             else resolve(result);
-          }
+          },
         );
 
         // Pipe stream → Cloudinary

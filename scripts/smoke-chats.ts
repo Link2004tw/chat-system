@@ -24,9 +24,15 @@ async function main() {
   // Reset state for repeatable runs (preserves _design/ index docs).
   await resetCouch();
 
-  await usersStore.getOrCreateUserByClerkId("user_alice", { username: "alice", email: "alice@x.com" });
+  await usersStore.getOrCreateUserByClerkId("user_alice", {
+    username: "alice",
+    email: "alice@x.com",
+  });
   await usersStore.getOrCreateUserByClerkId("user_bob", { username: "bob", email: "bob@x.com" });
-  await usersStore.getOrCreateUserByClerkId("user_carol", { username: "carol", email: "carol@x.com" });
+  await usersStore.getOrCreateUserByClerkId("user_carol", {
+    username: "carol",
+    email: "carol@x.com",
+  });
 
   console.log("Group chats…");
   const group = await chatsStore.createGroupChat({
@@ -48,7 +54,10 @@ async function main() {
 
   const byName = await chatsStore.getChatByName("General");
   check("chatsStore.getChatByName finds it", byName?._id === group._id);
-  check("chatsStore.getChatByName unknown → null", (await chatsStore.getChatByName("Nope")) === null);
+  check(
+    "chatsStore.getChatByName unknown → null",
+    (await chatsStore.getChatByName("Nope")) === null,
+  );
 
   console.log("DMs…");
   const dm = await chatsStore.getOrCreateDM("user_alice", "user_bob");
@@ -60,8 +69,36 @@ async function main() {
   check("chatsStore.getOrCreateDM is order-independent", dmReverse._id === dm._id);
   const dmId2 = await chatsStore.getOrCreateDMIds("user_bob", "user_alice");
   check("chatsStore.getOrCreateDMIds returns same id", dmId2 === dm._id);
-  check("room name is the other user", (await chatsStore.getRoomName(dm._id, "user_alice")) === "bob");
+  check(
+    "room name is the other user",
+    (await chatsStore.getRoomName(dm._id, "user_alice")) === "bob",
+  );
   check("room name for group is its name", (await chatsStore.getRoomName(group._id)) === "General");
+
+  console.log("Room picture…");
+  const noPicture = await chatsStore.getChatById(group._id);
+  check("group starts with no picture", noPicture?.pictureUrl === null);
+  const withPicture = await chatsStore.updateChatPicture(group._id, "https://img/room.png");
+  check(
+    "picture set on the chat view",
+    withPicture.pictureUrl === "https://img/room.png",
+    JSON.stringify(withPicture.pictureUrl),
+  );
+  const summaryAfter = await chatsStore.getChatSummaries("user_alice");
+  const groupSummary = (summaryAfter as any[]).find((s) => s._id === group._id);
+  check(
+    "summary exposes the room picture",
+    groupSummary?.pictureUrl === "https://img/room.png",
+    JSON.stringify(groupSummary),
+  );
+  const cleared = await chatsStore.updateChatPicture(group._id, "");
+  check("empty picture clears it", cleared.pictureUrl === null);
+  const dmSummary = (summaryAfter as any[]).find((s) => s._id === dm._id);
+  check(
+    "DM summary never exposes a picture",
+    dmSummary?.pictureUrl === undefined,
+    JSON.stringify(dmSummary),
+  );
 
   console.log("Chat list…");
   const aliceChats = await chatsStore.getUserChats("user_alice");
@@ -71,11 +108,20 @@ async function main() {
     JSON.stringify(aliceChats.map((c) => c._id)),
   );
   const carolChats = await chatsStore.getUserChats("user_carol");
-  check("carol sees group only", carolChats.some((c) => c._id === group._id) && !carolChats.some((c) => c._id === dm._id));
+  check(
+    "carol sees group only",
+    carolChats.some((c) => c._id === group._id) && !carolChats.some((c) => c._id === dm._id),
+  );
 
   console.log("Permissions…");
-  check("alice is in group + owner", chatsStore.isUserInChat(group, "user_alice") && chatsStore.isOwner(group, "user_alice"));
-  check("bob is member, not admin", chatsStore.isUserInChat(group, "user_bob") && !chatsStore.isAdmin(group, "user_bob"));
+  check(
+    "alice is in group + owner",
+    chatsStore.isUserInChat(group, "user_alice") && chatsStore.isOwner(group, "user_alice"),
+  );
+  check(
+    "bob is member, not admin",
+    chatsStore.isUserInChat(group, "user_bob") && !chatsStore.isAdmin(group, "user_bob"),
+  );
   check("stranger is not in chat", !chatsStore.isUserInChat(group, "user_nobody"));
   const adminsOnly = await chatsStore.createGroupChat({
     creatorId: "user_alice",
@@ -84,8 +130,14 @@ async function main() {
     access: "private",
     canSendMessages: "admins",
   });
-  check("members-only send policy blocks member", chatsStore.canSendMessage(adminsOnly, "user_bob") === false);
-  check("owner can send under admins policy", chatsStore.canSendMessage(adminsOnly, "user_alice") === true);
+  check(
+    "members-only send policy blocks member",
+    chatsStore.canSendMessage(adminsOnly, "user_bob") === false,
+  );
+  check(
+    "owner can send under admins policy",
+    chatsStore.canSendMessage(adminsOnly, "user_alice") === true,
+  );
 
   console.log("Read state…");
   const read = await chatsStore.makeAsRead(dm._id, "user_alice");

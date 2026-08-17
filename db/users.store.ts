@@ -14,15 +14,25 @@
 
 import type { DocumentFetchResponse, DocumentGetResponse, MaybeDocument } from "nano";
 import { couch } from "./couch.js";
+import * as cache from "./cache.js";
+import { isConflict } from "./db-util.js";
 import type { CouchUserDoc, UsernameClaimDoc } from "./schema.js";
 import { CouchUserSchema, UsernameClaimSchema, isNotFound, parseDoc } from "./schema.js";
 
 /** Public user record — same fields as the stored `CouchUserDoc`, but with
  * `createdAt`/`updatedAt` as `Date` (they're ISO strings on disk). */
-export interface CouchUser
-  extends Omit<CouchUserDoc, "createdAt" | "updatedAt" | "_rev"> {
+export interface CouchUser extends Omit<CouchUserDoc, "createdAt" | "updatedAt" | "_rev"> {
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** The only user fields kept in the Redis cache (Phase 11) — the display
+ * surface (avatar + name). `friends`/`deviceToken`/`encPublicKey` never
+ * leave CouchDB. */
+export interface UserPublicProfile {
+  userId: string;
+  username: string;
+  profileImageUrl: string;
 }
 
 export interface UserProfileInput {
@@ -47,19 +57,9 @@ const USERNAME_RE = /^[a-zA-Z0-9_]{3,30}$/;
 const users = () => couch().db.use(USERS);
 const usernames = () => couch().db.use(USERNAMES);
 
-function isConflict(err: unknown): boolean {
-  const e = err as { statusCode?: number; error?: string };
-  return e?.statusCode === 409 || e?.error === "conflict";
-}
-
 /** Stored user doc (ISO-string timestamps) → public record (`Date` timestamps). */
 function toUser(doc: unknown): CouchUser {
-  const d = parseDoc(
-    CouchUserSchema,
-    doc,
-    USERS,
-    (doc as { _id?: string } | null)?._id ?? "?",
-  );
+  const d = parseDoc(CouchUserSchema, doc, USERS, (doc as { _id?: string } | null)?._id ?? "?");
   return {
     _id: d._id,
     userId: d.userId,
@@ -72,6 +72,15 @@ function toUser(doc: unknown): CouchUser {
     encPublicKeyVersion: d.encPublicKeyVersion,
     createdAt: toDate(d.createdAt),
     updatedAt: toDate(d.updatedAt),
+  };
+}
+
+/** Full user record → the display-only surface kept in the Redis cache. */
+function toPublicProfile(user: CouchUser): UserPublicProfile {
+  return {
+    userId: user.userId,
+    username: user.username,
+    profileImageUrl: user.profileImageUrl,
   };
 }
 
@@ -102,253 +111,276 @@ export class UsersStore {
     }
   }
 
-/**
- * Returns the user for [clerkId], creating it from [input] on first sight —
- * the hot path: every request and WS message touches this.
- *
- * Username uniqueness is guaranteed by claiming `chat_usernames/{username}`
- * (PUT → 409 = taken → next candidate `name`, `name1`, `name2`, …). On a
- * concurrent user-doc conflict (two first-sight calls racing), the existing
- * user wins and any orphaned username claim is cleaned up.
- */
-  async getOrCreateUserByClerkId(
-  clerkId: string,
-  input: UserProfileInput = {},
-): Promise<CouchUser> {
-  const existing = await this.getUserByClerkId(clerkId);
-  if (existing) return existing;
+  /**
+   * Display-only user (id + name + avatar), read through the Redis cache
+   * (Phase 11). Never carries `friends`/`deviceToken`/`encPublicKey` — the
+   * cache is warmed from the full doc on a miss. Returns null for unknown ids.
+   */
+  async getUserPublicProfile(clerkId: string): Promise<UserPublicProfile | null> {
+    const cached = await cache.getUserProfileCached<UserPublicProfile>(clerkId);
+    if (cached) return cached;
+    const user = await this.getUserByClerkId(clerkId);
+    if (!user) return null;
+    const profile = toPublicProfile(user);
+    await cache.cacheUserProfile(clerkId, profile);
+    return profile;
+  }
 
-  const base = normalizeBaseUsername(input.username, input.email);
-  const data = {
-    userId: clerkId,
-    email: (input.email ?? "").toLowerCase(),
-    username: "",
-    profileImageUrl: input.profileImageUrl ?? "",
-    friends: [] as string[],
-    deviceToken: "",
-    encPublicKey: "",
-    encPublicKeyVersion: 0,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  };
+  /** Bulk variant of [getUserPublicProfile] — one `MGET` + a single CouchDB
+   * fetch for the misses, then the misses are written back to the cache. */
+  async getUserPublicProfiles(ids: string[]): Promise<UserPublicProfile[]> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
 
-  for (let i = 0; i < 25; i++) {
-    const candidate = i === 0 ? base : `${base}${i}`;
-    try {
-      // Claim the username first (atomic doc-id claim).
-      await usernames().insert(
-        { userId: clerkId } as unknown as MaybeDocument,
-        candidate,
-      );
-    } catch (err) {
-      if (isConflict(err)) continue; // taken → next candidate
-      throw err;
+    const cached = await cache.getManyUserProfilesCached<UserPublicProfile>(unique);
+    const out: UserPublicProfile[] = [];
+    const misses: string[] = [];
+    cached.forEach((profile, i) => {
+      if (profile) out.push(profile);
+      else misses.push(unique[i]!);
+    });
+
+    if (misses.length > 0) {
+      const found = await this.getUsersByClerkIds(misses);
+      for (const user of found) {
+        const profile = toPublicProfile(user);
+        out.push(profile);
+        await cache.cacheUserProfile(user.userId, profile);
+      }
     }
+    return out;
+  }
 
-    try {
-      const res = await users().insert(
-        { ...data, username: candidate } as unknown as MaybeDocument,
-        clerkId,
-      );
-      return toUser({
-        ...data,
-        username: candidate,
-        _id: res.id,
-        _rev: res.rev,
-      } as unknown as DocumentGetResponse & CouchUser);
-    } catch (err) {
-      if (isConflict(err)) {
-        // Someone else created the user while we were claiming — return
-        // theirs and drop our (possibly different) username claim.
-        const winner = await this.getUserByClerkId(clerkId);
-        if (winner && winner.username !== candidate) {
-          await usernames().destroy(candidate, await this.getRev(USERNAMES, candidate)).catch(() => {});
-        }
-        if (winner) return winner;
+  /**
+   * Returns the user for [clerkId], creating it from [input] on first sight —
+   * the hot path: every request and WS message touches this.
+   *
+   * Username uniqueness is guaranteed by claiming `chat_usernames/{username}`
+   * (PUT → 409 = taken → next candidate `name`, `name1`, `name2`, …). On a
+   * concurrent user-doc conflict (two first-sight calls racing), the existing
+   * user wins and any orphaned username claim is cleaned up.
+   */
+  async getOrCreateUserByClerkId(
+    clerkId: string,
+    input: UserProfileInput = {},
+  ): Promise<CouchUser> {
+    const existing = await this.getUserByClerkId(clerkId);
+    if (existing) return existing;
+
+    const base = normalizeBaseUsername(input.username, input.email);
+    const data = {
+      userId: clerkId,
+      email: (input.email ?? "").toLowerCase(),
+      username: "",
+      profileImageUrl: input.profileImageUrl ?? "",
+      friends: [] as string[],
+      deviceToken: "",
+      encPublicKey: "",
+      encPublicKeyVersion: 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    for (let i = 0; i < 25; i++) {
+      const candidate = i === 0 ? base : `${base}${i}`;
+      try {
+        // Claim the username first (atomic doc-id claim).
+        await usernames().insert({ userId: clerkId } as unknown as MaybeDocument, candidate);
+      } catch (err) {
+        if (isConflict(err)) continue; // taken → next candidate
         throw err;
       }
-      // Non-conflict failure on the user write — release our claim.
-      await usernames().destroy(candidate, await this.getRev(USERNAMES, candidate)).catch(() => {});
-      throw err;
-    }
-  }
-  throw new Error(`Could not claim a unique username for ${clerkId}`);
-}
 
-/** Reads the current `_rev` of a doc (for deletes), or "" if it's gone. */
+      try {
+        const res = await users().insert(
+          { ...data, username: candidate } as unknown as MaybeDocument,
+          clerkId,
+        );
+        // Defensive: a stale public profile can't normally exist for a brand-new
+        // user, but invalidating after create keeps the cache authoritative.
+        await cache.invalidateUser(clerkId);
+        return toUser({
+          ...data,
+          username: candidate,
+          _id: res.id,
+          _rev: res.rev,
+        } as unknown as DocumentGetResponse & CouchUser);
+      } catch (err) {
+        if (isConflict(err)) {
+          // Someone else created the user while we were claiming — return
+          // theirs and drop our (possibly different) username claim.
+          const winner = await this.getUserByClerkId(clerkId);
+          if (winner && winner.username !== candidate) {
+            await usernames()
+              .destroy(candidate, await this.getRev(USERNAMES, candidate))
+              .catch(() => {});
+          }
+          if (winner) return winner;
+          throw err;
+        }
+        // Non-conflict failure on the user write — release our claim.
+        await usernames()
+          .destroy(candidate, await this.getRev(USERNAMES, candidate))
+          .catch(() => {});
+        throw err;
+      }
+    }
+    throw new Error(`Could not claim a unique username for ${clerkId}`);
+  }
+
+  /** Reads the current `_rev` of a doc (for deletes), or "" if it's gone. */
   async getRev(dbName: string, docId: string): Promise<string> {
-  try {
-    const doc = await couch().db.use(dbName).get(docId);
-    return (doc as DocumentGetResponse)._rev ?? "";
-  } catch {
-    return "";
-  }
-}
-
-/**
- * Updates a user's profile. A username change claims the new name (releasing
- * the old) and enforces the same rules as the old Mongo schema.
- */
-  async updateUserProfile(
-  clerkId: string,
-  updates: { username?: string; profileImageUrl?: string },
-): Promise<CouchUser> {
-  const current = await this.getUserByClerkId(clerkId);
-  if (!current) throw new Error("User not found");
-
-  const patch: Record<string, unknown> = { updatedAt: new Date().toISOString() };
-
-  if (updates.profileImageUrl !== undefined) {
-    patch.profileImageUrl = updates.profileImageUrl;
-  }
-
-  if (updates.username && updates.username !== current.username) {
-    const next = updates.username.trim();
-    if (!USERNAME_RE.test(next)) {
-      throw new Error(
-        "Username must be 3-30 characters, letters/numbers/underscores only",
-      );
-    }
-    // Claim the new name first (PUT → 409 = taken).
     try {
-      await usernames().insert(
-        { userId: clerkId } as unknown as MaybeDocument,
-        next,
-      );
-    } catch (err) {
-      if (isConflict(err)) throw new UsernameTaken(next);
-      throw err;
-    }
-    patch.username = next;
-  }
-
-  // Write the user doc (RMW with _rev; retry on conflict).
-  const updated = await this.retryRmw(clerkId, patch);
-  if (updated && updates.username && updates.username !== current.username) {
-    // Release the old name (unless it's the same doc).
-    const oldName = current.username;
-    if (oldName && oldName !== updated.username) {
-      await usernames().destroy(oldName, await this.getRev(USERNAMES, oldName)).catch(() => {});
+      const doc = await couch().db.use(dbName).get(docId);
+      return (doc as DocumentGetResponse)._rev ?? "";
+    } catch {
+      return "";
     }
   }
-  return updated ?? current;
-}
 
-/** Read-modify-write on the user doc, retrying on conflict. */
-  async retryRmw(
+  /**
+   * Updates a user's profile. A username change claims the new name (releasing
+   * the old) and enforces the same rules as the old Mongo schema.
+   */
+  async updateUserProfile(
     clerkId: string,
-    patch: Record<string, unknown>,
-  ): Promise<CouchUser | null> {
-  for (let attempt = 0; attempt < 3; attempt++) {
+    updates: { username?: string; profileImageUrl?: string },
+  ): Promise<CouchUser> {
+    const current = await this.getUserByClerkId(clerkId);
+    if (!current) throw new Error("User not found");
+
+    const patch: Record<string, unknown> = { updatedAt: new Date().toISOString() };
+
+    if (updates.profileImageUrl !== undefined) {
+      patch.profileImageUrl = updates.profileImageUrl;
+    }
+
+    if (updates.username && updates.username !== current.username) {
+      const next = updates.username.trim();
+      if (!USERNAME_RE.test(next)) {
+        throw new Error("Username must be 3-30 characters, letters/numbers/underscores only");
+      }
+      // Claim the new name first (PUT → 409 = taken).
+      try {
+        await usernames().insert({ userId: clerkId } as unknown as MaybeDocument, next);
+      } catch (err) {
+        if (isConflict(err)) throw new UsernameTaken(next);
+        throw err;
+      }
+      patch.username = next;
+    }
+
+    // Write the user doc (RMW with _rev; retry on conflict).
+    const updated = await this.retryRmw(clerkId, patch);
+    // Username/avatar changed → the cached public profile is stale.
+    await cache.invalidateUser(clerkId);
+    if (updated && updates.username && updates.username !== current.username) {
+      // Release the old name (unless it's the same doc).
+      const oldName = current.username;
+      if (oldName && oldName !== updated.username) {
+        await usernames()
+          .destroy(oldName, await this.getRev(USERNAMES, oldName))
+          .catch(() => {});
+      }
+    }
+    return updated ?? current;
+  }
+
+  /** Read-modify-write on the user doc, retrying on conflict. */
+  async retryRmw(clerkId: string, patch: Record<string, unknown>): Promise<CouchUser | null> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const doc = await users()
+        .get(clerkId)
+        .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+      if (!doc) return null;
+      const merged = {
+        ...parseDoc(CouchUserSchema, doc, USERS, clerkId),
+        ...patch,
+      } as unknown as MaybeDocument;
+      try {
+        const res = await users().insert(merged, clerkId);
+        return toUser({
+          ...(merged as object),
+          _id: res.id,
+          _rev: res.rev,
+        } as unknown as DocumentGetResponse & CouchUser);
+      } catch (err) {
+        if (!isConflict(err)) throw err;
+        // Conflict → re-read and retry.
+      }
+    }
+    throw new Error(`Could not update user ${clerkId}: too many conflicts`);
+  }
+
+  // ── Push + device keys ────────────────────────────────────────────────
+
+  /** Registers (or replaces) the FCM device token for a user. */
+  async registerPushToken(clerkId: string, token: string): Promise<void> {
+    await this.retryRmw(clerkId, {
+      deviceToken: token.trim(),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  /** Registers the device public key for the dictionary, bumping the version. */
+  async registerEncPublicKey(clerkId: string, encPublicKey: string): Promise<number> {
     const doc = await users()
       .get(clerkId)
       .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
-    if (!doc) return null;
-    const merged = {
-      ...parseDoc(CouchUserSchema, doc, USERS, clerkId),
-      ...patch,
-    } as unknown as MaybeDocument;
-    try {
-      const res = await users().insert(merged, clerkId);
-      return toUser({
-        ...(merged as object),
-        _id: res.id,
-        _rev: res.rev,
-      } as unknown as DocumentGetResponse & CouchUser);
-    } catch (err) {
-      if (!isConflict(err)) throw err;
-      // Conflict → re-read and retry.
-    }
+    if (!doc) throw new Error("User not found");
+    const version = parseDoc(CouchUserSchema, doc, USERS, clerkId).encPublicKeyVersion + 1;
+    await this.retryRmw(clerkId, {
+      encPublicKey: encPublicKey.trim(),
+      encPublicKeyVersion: version,
+      updatedAt: new Date().toISOString(),
+    });
+    return version;
   }
-  throw new Error(`Could not update user ${clerkId}: too many conflicts`);
-}
 
-// ── Push + device keys ────────────────────────────────────────────────
-
-/** Registers (or replaces) the FCM device token for a user. */
-  async registerPushToken(
-  clerkId: string,
-  token: string,
-): Promise<void> {
-  await this.retryRmw(clerkId, {
-    deviceToken: token.trim(),
-    updatedAt: new Date().toISOString(),
-  });
-}
-
-/** Registers the device public key for the dictionary, bumping the version. */
-  async registerEncPublicKey(
-  clerkId: string,
-  encPublicKey: string,
-): Promise<number> {
-  const doc = await users()
-    .get(clerkId)
-    .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
-  if (!doc) throw new Error("User not found");
-  const version =
-    parseDoc(CouchUserSchema, doc, USERS, clerkId).encPublicKeyVersion + 1;
-  await this.retryRmw(clerkId, {
-    encPublicKey: encPublicKey.trim(),
-    encPublicKeyVersion: version,
-    updatedAt: new Date().toISOString(),
-  });
-  return version;
-}
-
-/**
- * Fetches users by Clerk ID via a bulk `_all_docs` fetch (missing ids are
- * skipped). Used by the push sender and dictionary participants.
- */
+  /**
+   * Fetches users by Clerk ID via a bulk `_all_docs` fetch (missing ids are
+   * skipped). Used by the push sender and dictionary participants.
+   */
   async getUsersByClerkIds(ids: string[]): Promise<CouchUser[]> {
-  const unique = [...new Set(ids)];
-  if (unique.length === 0) return [];
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
 
-  const res = (await users().fetch({ keys: unique })) as DocumentFetchResponse<CouchUser>;
-  const out: CouchUser[] = [];
-  for (const row of res.rows) {
-    if ("doc" in row && row.doc) {
-      const user = toUser(row.doc as DocumentGetResponse & CouchUser);
-      if (user) out.push(user);
+    const res = (await users().fetch({ keys: unique })) as DocumentFetchResponse<CouchUser>;
+    const out: CouchUser[] = [];
+    for (const row of res.rows) {
+      if ("doc" in row && row.doc) {
+        const user = toUser(row.doc as DocumentGetResponse & CouchUser);
+        if (user) out.push(user);
+      }
     }
+    return out;
   }
-  return out;
-}
 
-/** Non-empty FCM tokens for the given users (the push recipient set). */
+  /** Non-empty FCM tokens for the given users (the push recipient set). */
   async getPushTokens(ids: string[]): Promise<string[]> {
-  const found = await this.getUsersByClerkIds(ids);
-  return found.map((u) => u.deviceToken).filter((t) => t.length > 0);
-}
+    const found = await this.getUsersByClerkIds(ids);
+    return found.map((u) => u.deviceToken).filter((t) => t.length > 0);
+  }
 
-/**
- * Looks up a user by exact username, or null.
- */
-  async getUserByUsername(
-  username: string,
-): Promise<CouchUser | null> {
-  const name = username.trim();
-  const claim = await usernames()
-    .get(name)
-    .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
-  if (!claim) return null;
-  const parsed: UsernameClaimDoc = parseDoc(
-    UsernameClaimSchema,
-    claim,
-    USERNAMES,
-    name,
-  );
-  return this.getUserByClerkId(parsed.userId);
-}
+  /**
+   * Looks up a user by exact username, or null.
+   */
+  async getUserByUsername(username: string): Promise<CouchUser | null> {
+    const name = username.trim();
+    const claim = await usernames()
+      .get(name)
+      .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+    if (!claim) return null;
+    const parsed: UsernameClaimDoc = parseDoc(UsernameClaimSchema, claim, USERNAMES, name);
+    return this.getUserByClerkId(parsed.userId);
+  }
 
-/**
- * Username prefix search (case-insensitive, on the normalized lowercase
- * username) via the `by-username` Mango index. Same prefix-match semantics
- * as the Firestore version; no substring search (documented downgrade).
- */
-  async searchUsers(
-    q: string,
-    limit = 5,
-  ): Promise<CouchUser[]> {
+  /**
+   * Username prefix search (case-insensitive, on the normalized lowercase
+   * username) via the `by-username` Mango index. Same prefix-match semantics
+   * as the Firestore version; no substring search (documented downgrade).
+   */
+  async searchUsers(q: string, limit = 5): Promise<CouchUser[]> {
     const term = q.trim().toLowerCase();
     if (term.length < 2) return [];
     const res = await users().find({

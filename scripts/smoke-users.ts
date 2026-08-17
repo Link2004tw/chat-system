@@ -41,7 +41,10 @@ async function main() {
   const aliceAgain = await usersStore.getOrCreateUserByClerkId("user_alice", {
     email: "alice@example.com",
   });
-  check("getOrCreate is idempotent", aliceAgain._id === alice._id && aliceAgain.username === "alice");
+  check(
+    "getOrCreate is idempotent",
+    aliceAgain._id === alice._id && aliceAgain.username === "alice",
+  );
 
   const bob = await usersStore.getOrCreateUserByClerkId("user_bob", {
     email: "bob@example.com",
@@ -59,9 +62,15 @@ async function main() {
   const renamed = await usersStore.updateUserProfile("user_alice", { username: "alice_final" });
   check("username renamed", renamed.username === "alice_final");
 
-  const freed = await couch().db.use("chat_usernames").get("alice").catch(() => null);
+  const freed = await couch()
+    .db.use("chat_usernames")
+    .get("alice")
+    .catch(() => null);
   check("old username released", freed === null);
-  const aliceClaim = (await couch().db.use("chat_usernames").get("alice_final").catch(() => null)) as {
+  const aliceClaim = (await couch()
+    .db.use("chat_usernames")
+    .get("alice_final")
+    .catch(() => null)) as {
     userId?: string;
   } | null;
   check("new username claimed by alice", aliceClaim?.userId === "user_alice");

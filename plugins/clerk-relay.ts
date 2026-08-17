@@ -12,8 +12,7 @@ import type { FastifyInstance } from "fastify";
 // `fetch` times out against Clerk even though IPv4 works. The built-in
 // http(s) modules use Happy Eyeballs and fall back to IPv4.
 const CLERK_FRONTEND_API =
-  process.env.CLERK_FRONTEND_API ??
-  "https://harmless-bunny-39.clerk.accounts.dev";
+  process.env.CLERK_FRONTEND_API ?? "https://harmless-bunny-39.clerk.accounts.dev";
 
 interface UpstreamResponse {
   status: number;
@@ -134,10 +133,8 @@ export default async function clerkRelayPlugin(app: FastifyInstance) {
   // Avatar uploads arrive as `multipart/form-data` (Clerk's `updateUserImage`
   // posts the file with a boundary). Keep the raw bytes and the original
   // content-type so the boundary survives the relay.
-  app.addContentTypeParser(
-    "multipart/form-data",
-    { parseAs: "buffer" },
-    (_request, body, done) => done(null, body),
+  app.addContentTypeParser("multipart/form-data", { parseAs: "buffer" }, (_request, body, done) =>
+    done(null, body),
   );
 
   app.all<{ Params: { "*": string } }>(
@@ -149,9 +146,7 @@ export default async function clerkRelayPlugin(app: FastifyInstance) {
       const queryIdx = rawUrl.indexOf("?");
       const query = queryIdx >= 0 ? rawUrl.slice(queryIdx) : "";
 
-      const target = new URL(
-        `${CLERK_FRONTEND_API}/v1/${wildcard}${query}`,
-      );
+      const target = new URL(`${CLERK_FRONTEND_API}/v1/${wildcard}${query}`);
 
       const headers: Record<string, string> = {};
       for (const name of ["authorization", "accept", "accept-language"]) {
@@ -163,11 +158,7 @@ export default async function clerkRelayPlugin(app: FastifyInstance) {
       const contentType = request.headers["content-type"];
       if (contentType) headers["content-type"] = contentType;
       if (request.method !== "GET" && request.method !== "HEAD") {
-        const parsed = request.body as
-          | Record<string, unknown>
-          | string
-          | Buffer
-          | undefined;
+        const parsed = request.body as Record<string, unknown> | string | Buffer | undefined;
         let raw: Buffer | string | undefined;
         if (typeof parsed === "string") {
           raw = parsed;
@@ -177,9 +168,7 @@ export default async function clerkRelayPlugin(app: FastifyInstance) {
         } else if (parsed && typeof parsed === "object") {
           // Clerk web requests are flat form-urlencoded key/value pairs.
           raw = new URLSearchParams(
-            Object.fromEntries(
-              Object.entries(parsed).map(([k, v]) => [k, String(v)]),
-            ),
+            Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)])),
           ).toString();
         }
         if (raw instanceof Buffer) {
@@ -190,12 +179,7 @@ export default async function clerkRelayPlugin(app: FastifyInstance) {
       }
 
       try {
-        const upstream = await forward(
-          request.method,
-          target,
-          headers,
-          body,
-        );
+        const upstream = await forward(request.method, target, headers, body);
 
         const responseHeaders: Record<string, string> = {
           "content-type": upstream.headers["content-type"] ?? "application/json",

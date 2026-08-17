@@ -11,7 +11,7 @@ export interface CreateMessageInput {
   content: string;
   chatId: string;
   clerkUserId: string;
-  contentType?: "text" | "image" | "file" | "video" | "system";
+  contentType?: "text" | "image" | "file" | "video" | "audio" | "system";
   event?: "join" | "leave" | "kick" | "invite" | "room-update";
   replyToMessageId?: string | null;
   mimeType?: string | null;
@@ -19,17 +19,65 @@ export interface CreateMessageInput {
   cloudinaryPublicId?: string | null;
   fileName?: string | null;
   caption?: string | null;
+  /**
+   * False for admin notices ("X updated the room", invites, kicks, role
+   * changes) so they never become the chat's last message. Defaults to true.
+   */
+  bumpLastMessage?: boolean;
+  /** Resolved @mentions (server-side); `mentionAll` when `@all` present. */
+  mentions?: { userId: string; username: string }[];
+  mentionAll?: boolean;
 }
 
 export interface EditMessageInput {
   messageId: string;
   newContent: string;
   clerkUserId: string;
+  mentions?: { userId: string; username: string }[];
+  mentionAll?: boolean;
 }
 
 export interface DeleteMessageInput {
   messageId: string;
   clerkUserId: string;
+}
+
+/**
+ * Parses `@username` / `@all` tokens out of raw message content and resolves
+ * them against the room's current participants.
+ *
+ * - Whole-word, case-insensitive: `@bob,` mentions bob, `@bobbery` does not.
+ * - `@all` sets `mentionAll` (no expansion — clients and push resolve it).
+ * - Unknown / non-member usernames are dropped (stay plain text).
+ * - The author can never be mentioned (self-mentions are dropped); a
+ *   `@all` message is still marked `mentionAll` (others resolve it).
+ */
+export function parseMentions(
+  content: string,
+  participants: { userId: string; username: string }[],
+  authorId: string,
+): { mentions: { userId: string; username: string }[]; mentionAll: boolean } {
+  const mentionAll = /(^|[^\w])@all([^\w]|$)/i.test(content);
+  const byName = new Map(participants.map((p) => [p.username.toLowerCase(), p]));
+  const seen = new Set<string>();
+  const mentions: { userId: string; username: string }[] = [];
+  const re = /@([A-Za-z0-9_]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    const name = m[1];
+    if (!name || name.toLowerCase() === "all") continue;
+    // Whole-word guard: neither the char before nor after the token may be
+    // a word char (`foo@bob` and `@bobbery` are not mentions of bob).
+    const before = content[m.index - 1];
+    if (before && /[A-Za-z0-9_]/.test(before)) continue;
+    const after = content[m.index + m[0].length];
+    if (after && /[A-Za-z0-9_]/.test(after)) continue;
+    const hit = byName.get(name.toLowerCase());
+    if (!hit || hit.userId === authorId || seen.has(hit.userId)) continue;
+    seen.add(hit.userId);
+    mentions.push({ userId: hit.userId, username: hit.username });
+  }
+  return { mentions, mentionAll };
 }
 
 export class MessageService {
@@ -56,6 +104,10 @@ export class MessageService {
     return messagesStore.getMediaMessages(chatId);
   }
 
+  async getMessageById(messageId: string): Promise<PopulatedMessage | null> {
+    return messagesStore.getMessageById(messageId);
+  }
+
   // Create and save a new message
   async createMessage(input: CreateMessageInput) {
     if (!input.content?.trim()) {
@@ -64,11 +116,11 @@ export class MessageService {
     return messagesStore.createMessage(input);
   }
 
-  async editMessage({ messageId, newContent, clerkUserId }: EditMessageInput) {
-    if (!newContent?.trim()) {
+  async editMessage(input: EditMessageInput) {
+    if (!input.newContent?.trim()) {
       throw new Error("Message content cannot be empty");
     }
-    return messagesStore.editMessage({ messageId, newContent, clerkUserId });
+    return messagesStore.editMessage(input);
   }
 
   async deleteMessage({ messageId, clerkUserId }: DeleteMessageInput) {

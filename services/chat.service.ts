@@ -118,8 +118,16 @@ export class ChatService {
     return chatsStore.getUnreadCountForUser(chatId, id);
   }
 
+  async getUnreadMentionedCountForUser(chatId: string, id: string): Promise<number> {
+    return chatsStore.getUnreadMentionedCountForUser(chatId, id);
+  }
+
   async makeAsRead(chatId: string, userId: string) {
     return chatsStore.makeAsRead(chatId, userId);
+  }
+
+  async advanceReadCursor(chatId: string, clerkId: string, messageId: string, createdAt: string) {
+    return chatsStore.advanceReadCursor(chatId, clerkId, messageId, createdAt);
   }
 
   // ── Route-facing helpers (phase 7) ────────────────────────────────────
@@ -147,11 +155,7 @@ export class ChatService {
   }
 
   /** Sets a member's role (owner only; e.g. member <-> admin). */
-  async setRole(
-    chatId: string,
-    targetUserId: string,
-    role: "admin" | "member",
-  ) {
+  async setRole(chatId: string, targetUserId: string, role: "admin" | "member") {
     return chatsStore.setMemberRole(chatId, targetUserId, role);
   }
 
@@ -167,11 +171,12 @@ export class ChatService {
     return chatsStore.updateChatAccess(chatId, access, inviteCode);
   }
 
-  async setChatSendPolicy(
-    chatId: string,
-    canSendMessages: "everyone" | "admins",
-  ) {
+  async setChatSendPolicy(chatId: string, canSendMessages: "everyone" | "admins") {
     return chatsStore.updateChatSendPolicy(chatId, canSendMessages);
+  }
+
+  async setChatPicture(chatId: string, pictureUrl: string) {
+    return chatsStore.updateChatPicture(chatId, pictureUrl);
   }
 
   async destroyChat(chatId: string) {

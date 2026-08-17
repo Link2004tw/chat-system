@@ -20,9 +20,7 @@ export class DocValidationError extends Error {
   constructor(db: string, docId: string, issues: z.ZodIssue[]) {
     super(
       `Invalid ${db} document ${docId}: ` +
-        issues
-          .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
-          .join("; "),
+        issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; "),
     );
     this.name = "DocValidationError";
     this.db = db;
@@ -59,14 +57,9 @@ export function parseDoc<S extends z.ZodTypeAny>(
 const ChatAccess = z.enum(["direct", "private", "public", "protected"]);
 const ChatSendPolicy = z.enum(["everyone", "admins"]);
 const MemberRole = z.enum(["owner", "admin", "member", "guest"]);
-const MessageContentType = z.enum(["text", "image", "file", "video", "system"]);
+const MessageContentType = z.enum(["text", "image", "file", "video", "audio", "system"]);
 const MessageEvent = z.enum(["join", "leave", "kick", "invite", "room-update"]);
-const FriendRequestStatus = z.enum([
-  "pending",
-  "accepted",
-  "declined",
-  "cancelled",
-]);
+const FriendRequestStatus = z.enum(["pending", "accepted", "declined", "cancelled"]);
 const JoinRequestStatus = z.enum(["pending", "approved", "rejected"]);
 
 // ── Document schemas ─────────────────────────────────────────────────────
@@ -141,6 +134,7 @@ export const ChatDocSchema = z
     createdBy: z.string(),
     inviteCode: z.string().nullable(),
     dmKey: z.string().nullable(),
+    pictureUrl: z.string().nullable().optional(),
     canSendMessages: ChatSendPolicy,
     lastMessage: z.string().nullable(),
     lastMessageAt: z.string().nullable(),
@@ -190,6 +184,11 @@ export const MessageDocSchema = z
     fileSize: z.number(),
     cloudinaryPublicId: z.string().nullable(),
     caption: z.string().nullable(),
+    /** Resolved @mentions (server-side on send): members mentioned by name.
+     * `mentionAll` is true when the content contained `@all`. Both default
+     * so legacy docs parse unchanged. */
+    mentions: z.array(z.object({ userId: z.string(), username: z.string() })).default([]),
+    mentionAll: z.boolean().default(false),
     createdAt: z.string(),
     _rev: z.string().optional(),
   })

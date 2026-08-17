@@ -76,8 +76,17 @@ async function main() {
   await usersStore.registerPushToken("user_alice", "tokA");
   await usersStore.registerPushToken("user_bob", "tokB");
   await usersStore.registerPushToken("user_carol", "tokC");
-  const tokens = await usersStore.getPushTokens(["user_alice", "user_bob", "user_carol", "user_nobody"]);
-  check("push tokens resolved (unknown skipped)", tokens.length === 3 && tokens.includes("tokA") && tokens.includes("tokC"), tokens.join(","));
+  const tokens = await usersStore.getPushTokens([
+    "user_alice",
+    "user_bob",
+    "user_carol",
+    "user_nobody",
+  ]);
+  check(
+    "push tokens resolved (unknown skipped)",
+    tokens.length === 3 && tokens.includes("tokA") && tokens.includes("tokC"),
+    tokens.join(","),
+  );
   await usersStore.registerPushToken("user_alice", "tokA2");
   const tokens2 = await usersStore.getPushTokens(["user_alice"]);
   check("token replaced", tokens2.length === 1 && tokens2[0] === "tokA2");
@@ -87,20 +96,38 @@ async function main() {
   console.log("Dictionary…");
   const none = await dictionaryStore.getDictionary(chat._id, "user_alice");
   check("no dictionary yet → null", none.dictionary === null);
-  check("participants carry keys", none.participants.length === 2 && none.participants.find((p) => p.userId === "user_bob")?.encPublicKey === "bobpubkey2");
+  check(
+    "participants carry keys",
+    none.participants.length === 2 &&
+      none.participants.find((p) => p.userId === "user_bob")?.encPublicKey === "bobpubkey2",
+  );
 
   const saved = await dictionaryStore.saveDictionary(chat._id, "user_alice", payload(1));
   check("save v1 ok", saved.version === 1);
   const after = await dictionaryStore.getDictionary(chat._id, "user_bob");
-  check("dictionary round-trips", after.dictionary?.version === 1 && after.dictionary?.ciphertext === "abc" && after.dictionary?.wraps.length === 1);
-  await expectError("same version rejected", () => dictionaryStore.saveDictionary(chat._id, "user_alice", payload(1)));
-  await expectError("older version rejected", () => dictionaryStore.saveDictionary(chat._id, "user_alice", payload(0)));
+  check(
+    "dictionary round-trips",
+    after.dictionary?.version === 1 &&
+      after.dictionary?.ciphertext === "abc" &&
+      after.dictionary?.wraps.length === 1,
+  );
+  await expectError("same version rejected", () =>
+    dictionaryStore.saveDictionary(chat._id, "user_alice", payload(1)),
+  );
+  await expectError("older version rejected", () =>
+    dictionaryStore.saveDictionary(chat._id, "user_alice", payload(0)),
+  );
   const saved2 = await dictionaryStore.saveDictionary(chat._id, "user_bob", payload(2, "newblob"));
   check("member can save newer version", saved2.version === 2);
-  await expectError("non-member cannot save", () => dictionaryStore.saveDictionary(chat._id, "user_carol", payload(3)));
-  await expectError("non-member cannot read", () => dictionaryStore.getDictionary(chat._id, "user_carol"));
+  await expectError("non-member cannot save", () =>
+    dictionaryStore.saveDictionary(chat._id, "user_carol", payload(3)),
+  );
+  await expectError("non-member cannot read", () =>
+    dictionaryStore.getDictionary(chat._id, "user_carol"),
+  );
   await expectError("oversize blob rejected", () =>
-    dictionaryStore.saveDictionary(chat._id, "user_alice", payload(3, "x".repeat(64 * 1024 + 1))));
+    dictionaryStore.saveDictionary(chat._id, "user_alice", payload(3, "x".repeat(64 * 1024 + 1))),
+  );
 
   console.log(failures === 0 ? "\nAll smoke checks passed ✓" : `\n${failures} check(s) failed ✗`);
   process.exit(failures === 0 ? 0 : 1);
