@@ -5,6 +5,7 @@ import fastify from "fastify";
 import fastifySwagger from "@fastify/swagger";
 import fastifySwaggerUi from "@fastify/swagger-ui";
 import fastifySensible from "@fastify/sensible";
+import helmet from "@fastify/helmet";
 import websocket from "@fastify/websocket";
 import clerkAuthPlugin from "./plugins/clerk.js";
 import clerkRelayPlugin from "./plugins/clerk-relay.js";
@@ -43,12 +44,25 @@ await app.register(websocket);
 
 await app.register(websocketChatListPlugin);
 await app.register(websocketChatPlugin);
+await app.register(helmet, {
+  // JSON API — CSP belongs on the web frontend that renders HTML. Keeping
+  // the default here would also break @fastify/swagger-ui's inline styles.
+  contentSecurityPolicy: false,
+  // The Next.js/Flutter clients are different origins by design, so the API
+  // must remain loadable cross-origin.
+  crossOriginResourcePolicy: { policy: "cross-origin" },
+});
+
 await app.register(import("@fastify/cors"), {
   origin: [
     // Flutter web's dev server uses a random localhost port.
     /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/,
-    "https://your-vercel-domain.vercel.app",
-    "192.168.1.14:3000",
+    // Real deployments go here via CORS_ORIGINS (comma-separated origins,
+    // e.g. CORS_ORIGINS=https://chat.example.com,https://admin.example.com).
+    ...(process.env.CORS_ORIGINS ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
   ],
   credentials: true,
   // @fastify/cors v11 defaults to GET,HEAD,POST — the app also uses
@@ -135,6 +149,11 @@ app.setErrorHandler((error: FastifyError, request, reply) => {
 
   if (statusCode === 401) {
     reply.code(401).send({ error: "Unauthorized", message: error.message });
+  } else if (statusCode >= 500) {
+    // Server-side failures must not leak internals (stack traces, CouchDB/
+    // Cloudinary messages) to clients — the full error stays in the logs.
+    request.log.error(error);
+    reply.code(statusCode).send({ error: "Internal server error" });
   } else {
     request.log.error(error);
     reply.code(statusCode).send({
