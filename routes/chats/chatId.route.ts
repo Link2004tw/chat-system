@@ -7,6 +7,7 @@ import { messagesStore } from "../../db/messages.store.js";
 import messagesRoutes from "../messages/messages.route.js";
 import { requestsStore } from "../../db/requests.store.js";
 import type { BroadcastMessage } from "../../plugins/websocket.js";
+import { normalizeRoomName } from "../../utils/roomName.js";
 
 interface UpdateNameBody {
   name: string;
@@ -103,7 +104,13 @@ export default async function chatIdRoutes(app: FastifyInstance) {
 
   app.put<{ Params: { chatId: string }; Body: UpdateNameBody }>("/name", async (request, reply) => {
     const { currentUser, chatId } = await validateChatAndAdmin(request);
-    const { name } = request.body;
+
+    const name = normalizeRoomName(request.body?.name);
+    if (name === null) {
+      throw app.httpErrors.badRequest(
+        "Room name must be 1–50 characters (no newlines)",
+      );
+    }
 
     const updatedChat = await app.chatService.setChatName(chatId, name);
 

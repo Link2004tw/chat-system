@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
 import dmRoutes from "./dm.route.js";
 import chatIdRoutes from "./chatId.route.js";
+import { normalizeRoomName } from "../../utils/roomName.js";
 
 // Types for request bodies/params (great TS practice!)
 interface CreateChatBody {
@@ -30,21 +31,24 @@ export default async function chatRoutes(app: FastifyInstance) {
   // POST /api/chats - Create a new group chat
   app.post<{ Body: CreateChatBody }>("/", async (request, reply) => {
     const clerkUserId = await getCurrentUserId(request);
-    const { name, participantIds = [], access, canSendMessages } = request.body;
+    const { participantIds = [], access, canSendMessages } = request.body;
 
     if (access && !["public", "private", "protected"].includes(access)) {
       throw app.httpErrors.badRequest("Invalid access type");
     }
 
-    if (!name?.trim()) {
-      throw app.httpErrors.badRequest("Chat name is required");
+    const roomName = normalizeRoomName(request.body?.name);
+    if (roomName === null) {
+      throw app.httpErrors.badRequest(
+        "Room name must be 1–50 characters (no newlines)",
+      );
     }
     console.log("Creating chat with name:", clerkUserId);
     const me = await getOrCreateUserById(clerkUserId);
     console.log("Current user:", me);
     const chat = await request.server.chatService.createGroupChat(
       me._id.toString(),
-      name.trim(),
+      roomName,
       participantIds,
       access || "public",
       canSendMessages || "everyone",

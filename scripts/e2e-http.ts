@@ -339,6 +339,48 @@ async function main() {
   });
   check("bob REST send restored 201", resend.status === 201, resend);
 
+  // ── 5d. Room name validation ──────────────────────────────────────────
+  console.log("\n[5d] room name validation");
+  await refreshTokens();
+
+  const renameEmpty = await api("PUT", `/api/chats/${groupId}/name`, alice, {
+    name: "   ",
+  });
+  check("rename empty name 400", renameEmpty.status === 400, renameEmpty);
+
+  const longName = "x".repeat(51);
+  const renameTooLong = await api("PUT", `/api/chats/${groupId}/name`, alice, {
+    name: longName,
+  });
+  check("rename >50 chars 400", renameTooLong.status === 400, renameTooLong);
+
+  const renameNewline = await api("PUT", `/api/chats/${groupId}/name`, alice, {
+    name: "Bad\nName",
+  });
+  check("rename with newline 400", renameNewline.status === 400, renameNewline);
+
+  const renameOk = await api("PUT", `/api/chats/${groupId}/name`, alice, {
+    name: "Renamed For Validation",
+  });
+  check("rename valid 200", renameOk.status === 200, renameOk);
+
+  const renameRestore = await api("PUT", `/api/chats/${groupId}/name`, alice, {
+    name: "E2E Cutover Room",
+  });
+  check("restore room name 200", renameRestore.status === 200, renameRestore);
+
+  const createEmpty = await api("POST", "/api/chats", alice, {
+    name: " ",
+    access: "public",
+  });
+  check("create empty name 400", createEmpty.status === 400, createEmpty);
+
+  const createTooLong = await api("POST", "/api/chats", alice, {
+    name: longName,
+    access: "public",
+  });
+  check("create >50 chars 400", createTooLong.status === 400, createTooLong);
+
   // ── 6. Dictionary + push token + public key ──────────────────────────
   console.log("\n[6] dictionary + push + public-key");
   await refreshTokens();

@@ -17,8 +17,13 @@ import { couch, COUCH_DATABASES } from "../db/couch.js";
 const FOLDER = "chats/";
 const dryRun = !process.argv.includes("--confirm");
 
-async function listChatAssets(): Promise<string[]> {
-  const ids: string[] = [];
+interface ChatAsset {
+  publicId: string;
+  resourceType: string;
+}
+
+async function listChatAssets(): Promise<ChatAsset[]> {
+  const assets: ChatAsset[] = [];
   let nextCursor: string | undefined;
   do {
     const page = await cloudinary.api.resources({
@@ -27,12 +32,22 @@ async function listChatAssets(): Promise<string[]> {
       max_results: 500,
       next_cursor: nextCursor,
     });
-    for (const r of (page.resources ?? []) as Array<{ public_id?: string }>) {
-      if (r.public_id) ids.push(r.public_id);
+    for (const r of (page.resources ?? []) as Array<{
+      public_id?: string;
+      resource_type?: string;
+    }>) {
+      if (r.public_id) {
+        assets.push({
+          publicId: r.public_id,
+          // destroy() rejects "auto" — use the asset's own resource type
+          // (image/video/raw) so audio (stored as video) and raw files work.
+          resourceType: r.resource_type ?? "image",
+        });
+      }
     }
     nextCursor = page.next_cursor as string | undefined;
   } while (nextCursor);
-  return ids;
+  return assets;
 }
 
 async function listReferencedIds(): Promise<Set<string>> {
@@ -75,7 +90,9 @@ async function main() {
 
   const [assets, refs] = await Promise.all([listChatAssets(), listReferencedIds()]);
 
-  const orphans = assets.filter((id) => !refs.has(id)).sort();
+  const orphans = assets
+    .filter((a) => !refs.has(a.publicId))
+    .sort((a, b) => a.publicId.localeCompare(b.publicId));
   console.log(
     `Cloudinary assets in ${FOLDER}: ${assets.length}, referenced in CouchDB: ${refs.size}, orphans: ${orphans.length}`,
   );
@@ -84,8 +101,8 @@ async function main() {
     console.log("Nothing to clean up.");
     return;
   }
-  for (const id of orphans) {
-    console.log(`  ${dryRun ? "[would delete]" : "[deleting]"} ${id}`);
+  for (const a of orphans) {
+    console.log(`  ${dryRun ? "[would delete]" : "[deleting]"} ${a.publicId}`);
   }
 
   if (dryRun) return;
@@ -94,17 +111,19 @@ async function main() {
   // never aborts the loop.
   let ok = 0;
   let failed = 0;
-  for (const id of orphans) {
+  for (const a of orphans) {
     try {
-      const res = await cloudinary.uploader.destroy(id, { resource_type: "auto" });
+      const res = await cloudinary.uploader.destroy(a.publicId, {
+        resource_type: a.resourceType,
+      });
       if (res?.result === "ok" || res?.result === "not found") ok++;
       else {
         failed++;
-        console.warn(`  destroy ${id} returned "${res?.result}"`);
+        console.warn(`  destroy ${a.publicId} returned "${res?.result}"`);
       }
     } catch (err) {
       failed++;
-      console.warn(`  destroy ${id} failed:`, err);
+      console.warn(`  destroy ${a.publicId} failed:`, err);
     }
   }
   console.log(`Deleted ${ok}/${orphans.length} orphaned assets (${failed} failed).`);
