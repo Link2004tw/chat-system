@@ -338,16 +338,25 @@ export class ChatsStore {
   }
 
   canSendMessage(chat: ChatView, clerkId: string): boolean {
+    return this.sendMessageDeniedReason(chat, clerkId) === null;
+  }
+
+  /**
+   * Returns null if [clerkId] may post to [chat], otherwise a human-readable
+   * reason. Enforces membership, guest role, mute, and the read-only
+   * (`canSendMessages: "admins"`) room policy.
+   */
+  sendMessageDeniedReason(chat: ChatView, clerkId: string): string | null {
     const member = chat.participants.find((p) => p.user.userId === clerkId);
-    if (!member) return false;
-    if (member.role === "guest") return false;
+    if (!member) return "You're not a member of this chat";
+    if (member.role === "guest") return "Guests can't send messages in this chat";
     if (member.mutedUntil && Date.parse(member.mutedUntil) > Date.now()) {
-      return false;
+      return "You're muted in this chat";
     }
     if (chat.canSendMessages === "admins" && member.role !== "admin" && member.role !== "owner") {
-      return false;
+      return "Only admins can send messages in this chat";
     }
-    return true;
+    return null;
   }
 
   /**

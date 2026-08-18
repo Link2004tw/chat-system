@@ -83,6 +83,17 @@ export default async function messagesRoutes(app: FastifyInstance) {
     const { chatId } = request.params;
     const { content } = request.body;
 
+    // Enforce room send policy (read-only / guests / muted) on the REST path
+    // too — mirror of the WebSocket gate in plugins/websocket.ts.
+    const chat = await chatsStore.getChatById(chatId);
+    if (!chat) {
+      throw app.httpErrors.notFound("Chat not found");
+    }
+    const deniedReason = chatsStore.sendMessageDeniedReason(chat, clerkUserId);
+    if (deniedReason) {
+      throw app.httpErrors.forbidden(deniedReason);
+    }
+
     const message = await messagesStore.createMessage({
       content,
       chatId,

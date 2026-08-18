@@ -273,6 +273,72 @@ async function main() {
   const del = await api("DELETE", `/api/chats/${groupId}/messages/${msg2.data._id}`, bob);
   check("delete message 200", del.status === 200, del);
 
+  // ── 5c. Read-only room enforcement ────────────────────────────────────
+  // alice (owner) locks the room to admins; bob (member) must be blocked on
+  // both the REST and WebSocket send paths, with nothing persisted.
+  console.log("\n[5c] read-only room enforcement");
+  await refreshTokens();
+  const setAdminOnly = await api("PUT", `/api/chats/${groupId}/canSendMessage`, alice, {
+    canSendMessages: "admins",
+  });
+  check("set canSendMessages=admins", setAdminOnly.status === 200, setAdminOnly);
+
+  const blockedSend = await api("POST", `/api/chats/${groupId}/messages`, bob, {
+    content: "blocked by read-only room",
+  });
+  check("bob REST send blocked 403", blockedSend.status === 403, blockedSend);
+
+  let wsError: string | null = null;
+  await new Promise<void>((resolve) => {
+    const ws = new WebSocket(
+      `${BASE.replace(/^http/, "ws")}/ws/chat?token=${encodeURIComponent(bob)}&chatId=${groupId}`,
+    );
+    const timer = setTimeout(() => {
+      ws.close();
+      resolve();
+    }, 8000);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: "message", content: "blocked via ws", contentType: "text" }));
+    };
+    ws.onmessage = (evt: MessageEvent) => {
+      const msg = JSON.parse(String(evt.data));
+      if (msg.type === "error") {
+        wsError = msg.text;
+        ws.close();
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    ws.onclose = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+  check(
+    "bob WS send blocked with error",
+    !!wsError && /can't send|admins|muted|guest/i.test(wsError ?? ""),
+    wsError,
+  );
+
+  const histAfterBlock = await api("GET", `/api/chats/${groupId}/messages?limit=50`, alice);
+  const afterContents = (histAfterBlock.data?.messages ?? []).map((m: any) => m.content);
+  check(
+    "blocked messages not persisted",
+    !afterContents.includes("blocked by read-only room") &&
+      !afterContents.includes("blocked via ws"),
+    afterContents,
+  );
+
+  const restore = await api("PUT", `/api/chats/${groupId}/canSendMessage`, alice, {
+    canSendMessages: "everyone",
+  });
+  check("restore canSendMessages=everyone", restore.status === 200, restore);
+
+  const resend = await api("POST", `/api/chats/${groupId}/messages`, bob, {
+    content: "bob sends again after restore",
+  });
+  check("bob REST send restored 201", resend.status === 201, resend);
+
   // ── 6. Dictionary + push token + public key ──────────────────────────
   console.log("\n[6] dictionary + push + public-key");
   await refreshTokens();

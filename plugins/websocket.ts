@@ -82,6 +82,29 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
         return;
       }
 
+      // ── Handle incoming messages ──
+      // Attach the message listener immediately (before the user/chat/history
+      // setup below) so frames from eager clients that send on open aren't
+      // dropped by `ws` — it only emits 'message' to listeners that already
+      // exist. Each message waits for `ready`, resolved once setup completes.
+      let pendingFile: {
+        name: string;
+        size: number;
+        mime: string;
+        replyTo: string | null;
+        chunks: Buffer[];
+        receivedBytes: number;
+        caption: string | null;
+      } | null = null;
+      let markReady: () => void = () => {};
+      const ready = new Promise<void>((resolve) => {
+        markReady = resolve;
+      });
+
+      socket.on("message", (raw: any, isBinary: boolean) => {
+        void ready.then(() => handleIncoming(raw, isBinary));
+      });
+
       // Get current user
       const user = await getOrCreateUserById(clerkUserId);
       if (!user) {
@@ -169,18 +192,9 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
 
       socket.send(JSON.stringify({ type: "system", text: "Welcome!" }));
 
-      let pendingFile: {
-        name: string;
-        size: number;
-        mime: string;
-        replyTo: string | null;
-        chunks: Buffer[];
-        receivedBytes: number;
-        caption: string | null;
-      } | null = null;
+      markReady(); // setup complete — eager/queued client messages may proceed
 
-      // ── Handle incoming messages ──
-      socket.on("message", async (raw, isBinary) => {
+      const handleIncoming = async (raw: any, isBinary: boolean) => {
         try {
           if (!isBinary) {
             const data = JSON.parse(raw.toString()) as {
@@ -210,6 +224,16 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                     text: "Another upload is already in progress",
                   }),
                 );
+                return;
+              }
+
+              // Read-only / muted / guest rooms: refuse before buffering any
+              // chunks or touching Cloudinary.
+              const deniedReason = chat
+                ? chatsStore.sendMessageDeniedReason(chat, clerkUserId)
+                : null;
+              if (deniedReason) {
+                socket.send(JSON.stringify({ type: "error", text: deniedReason }));
                 return;
               }
 
@@ -258,6 +282,15 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             switch (data.type) {
               case "message": {
                 if (typeof data.content !== "string" || !data.content.trim()) return;
+
+                // Read-only / muted / guest rooms: refuse before persisting.
+                const deniedReason = chat
+                  ? chatsStore.sendMessageDeniedReason(chat, clerkUserId)
+                  : null;
+                if (deniedReason) {
+                  socket.send(JSON.stringify({ type: "error", text: deniedReason }));
+                  return;
+                }
 
                 // Resolve @mentions / @all against the room's members. The
                 // raw text is stored as-is; mentions are derived metadata.
@@ -622,7 +655,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             }),
           );
         }
-      });
+      };
 
       // ── Cleanup on close ──
       socket.on("close", async () => {
