@@ -24,6 +24,7 @@ import { ChatDocSchema, MessageDocSchema, isNotFound, parseDoc } from "./schema.
 import { usersStore } from "./users.store.js";
 import { chatsStore } from "./chats.store.js";
 import { decryptMessage, encryptMessage } from "../utils/encryptHelper.js";
+import { deleteFromCloudinary } from "../services/cloudinary.service.js";
 
 export type MessageContentType = "text" | "image" | "file" | "video" | "audio" | "system";
 export type MessageEvent = "join" | "leave" | "kick" | "invite" | "room-update";
@@ -631,6 +632,11 @@ export class MessagesStore {
     // A hard-deleted message is gone from unread counts and (possibly) the
     // chat-list preview.
     await cache.invalidateChat(doc.chatId);
+    // Best-effort: remove the Cloudinary asset for hard-deleted media. Never
+    // fails the request — a leftover is caught by the orphan-cleanup script.
+    if (doc.cloudinaryPublicId) {
+      void deleteFromCloudinary(doc.cloudinaryPublicId, doc.contentType);
+    }
     return { success: true, deletedMessageId: messageId };
   }
 

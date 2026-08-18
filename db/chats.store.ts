@@ -22,6 +22,7 @@ import type { ChatDoc, MemberDoc } from "./schema.js";
 import { ChatDocSchema, MemberDocSchema, isNotFound, parseDoc } from "./schema.js";
 import { usersStore } from "./users.store.js";
 import { decryptMessage } from "../utils/encryptHelper.js";
+import { deleteCloudinaryResources } from "../services/cloudinary.service.js";
 
 export type ChatAccess = "direct" | "private" | "public" | "protected";
 export type ChatSendPolicy = "everyone" | "admins";
@@ -851,6 +852,36 @@ export class ChatsStore {
 
   /** Deletes a chat (empty-room cleanup on leave). */
   async deleteChat(chatId: string): Promise<void> {
+    // Best-effort: remove this chat's media assets from Cloudinary before the
+    // messages go. Never fails the teardown — leftovers are caught by the
+    // orphan-cleanup script.
+    const msgDb = couch().db.use("chat_messages");
+    try {
+      const media = await msgDb.find({
+        selector: { chatId, cloudinaryPublicId: { $exists: true } },
+        fields: ["_id", "cloudinaryPublicId", "contentType"],
+      });
+      const assets = (media.docs as unknown as Array<{
+        cloudinaryPublicId?: string;
+        contentType?: string;
+      }>)
+        .map((d) => ({
+          publicId: d.cloudinaryPublicId as string,
+          contentType: d.contentType as string,
+        }))
+        .filter((a) => typeof a.publicId === "string");
+      if (assets.length > 0) {
+        const { ok, failed } = await deleteCloudinaryResources(assets);
+        if (failed > 0) {
+          console.warn(
+            `[chats] deleted ${ok}/${assets.length} Cloudinary assets for chat ${chatId} (${failed} failed)`,
+          );
+        }
+      }
+    } catch (err) {
+      console.warn(`[chats] Cloudinary cleanup for chat ${chatId} failed:`, err);
+    }
+
     const res = await members().list({
       startkey: `${chatId}:`,
       endkey: `${chatId}:\ufff0`,
