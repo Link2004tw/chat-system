@@ -11,6 +11,7 @@ import clerkRelayPlugin from "./plugins/clerk-relay.js";
 import realtimePlugin from "./plugins/realtime.js";
 import websocketChatListPlugin from "./plugins/websocketChats-update.js";
 import websocketChatPlugin from "./plugins/websocket.js";
+import { ChatService } from "./services/chat.service.js";
 import routes from "./routes/index.js";
 import { initCouch } from "./db/couch.js";
 import * as cache from "./db/cache.js";
@@ -86,6 +87,7 @@ try {
 // source of truth; the cache is a read-through layer with explicit
 // invalidation + TTL safety nets.
 await cache.init();
+app.decorate("chatService", new ChatService());
 await app.register(import("@fastify/multipart"), {
   limits: {
     fileSize: 10 * 1024 * 1024,

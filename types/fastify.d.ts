@@ -3,6 +3,7 @@
 // (picked up via tsconfig's `**/*.ts`), so nothing imports this file.
 
 import type { BroadcastMessage } from "../plugins/websocket.js";
+import type { ChatService } from "../services/chat.service.js";
 import type { WebSocket } from "ws";
 
 /** Chat-list WS payloads (see plugins/websocketChats-update.ts). */
@@ -131,6 +132,7 @@ declare module "fastify" {
   interface FastifyInstance {
     broadcastToUser: (userId: string, payload: ChatListBroadcast) => void;
     broadcastToChat: (chatId: string, payload: BroadcastMessage) => void;
+    chatService: ChatService;
     userListClients: Map<string, Set<WebSocket>>;
   }
 

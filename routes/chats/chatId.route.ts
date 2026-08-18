@@ -105,7 +105,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     const { currentUser, chatId } = await validateChatAndAdmin(request);
     const { name } = request.body;
 
-    const updatedChat = await chatsStore.setChatName(chatId, name);
+    const updatedChat = await app.chatService.setChatName(chatId, name);
 
     await broadcastRoomUpdate(app, chatId, { name }, currentUser);
 
@@ -122,7 +122,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
         throw app.httpErrors.badRequest("Cannot set direct access");
       }
 
-      const updatedChat = await chatsStore.setChatAccess(
+      const updatedChat = await app.chatService.setChatAccess(
         chatId,
         access,
         inviteCode,
@@ -140,7 +140,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       const { currentUser, chatId } = await validateChatAndAdmin(request);
       const { canSendMessages } = request.body;
 
-      const updatedChat = await chatsStore.setChatSendPolicy(
+      const updatedChat = await app.chatService.setChatSendPolicy(
         chatId,
         canSendMessages,
       );
@@ -161,7 +161,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       const { currentUser, chatId } = await validateChatAndAdmin(request);
       const { pictureUrl } = request.body;
 
-      const updatedChat = await chatsStore.setChatPicture(chatId, pictureUrl);
+      const updatedChat = await app.chatService.setChatPicture(chatId, pictureUrl);
 
       await broadcastRoomUpdate(app, chatId, { pictureUrl }, currentUser);
 
@@ -221,7 +221,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       return reply.status(200).send({ message: "Already a member" });
     }
 
-    await chatsStore.joinChat(chatId, user.userId);
+    await app.chatService.joinChat(chatId, user.userId);
 
     return reply.status(201).send({
       message: "Joined chat successfully",
@@ -280,7 +280,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       if (exists) {
         return reply.code(400).send({ message: "User already in chat" });
       }
-      await chatsStore.joinChat(chatId, userToInvite.userId);
+      await app.chatService.joinChat(chatId, userToInvite.userId);
 
       const systemMessage = await messagesStore.createMessage({
         clerkUserId: clerkUserId,
@@ -343,16 +343,16 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     const wasOwner = leavingParticipant.role === "owner";
     const remaining = chat.participants.filter((p) => p.user.userId !== user.userId);
 
-    await chatsStore.leaveChat(chatId, user.userId);
+    await app.chatService.leaveChat(chatId, user.userId);
 
     if (wasOwner) {
       if (remaining.length === 0) {
         // Room empty → delete room
-        await chatsStore.destroyChat(chatId);
+        await app.chatService.destroyChat(chatId);
         return reply.send({ success: true, message: "Room deleted" });
       } else {
         // Transfer ownership to first admin/member
-        await chatsStore.promoteMember(chatId, remaining[0]!.user.userId);
+        await app.chatService.promoteMember(chatId, remaining[0]!.user.userId);
       }
     }
 
@@ -540,7 +540,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
         return reply.code(403).send({ message: "Cannot kick the owner" });
       }
 
-      await chatsStore.leaveChat(chatId, targettedUserId);
+      await app.chatService.leaveChat(chatId, targettedUserId);
 
       const targetUser = await usersStore.getUserByClerkId(targettedUserId);
 
@@ -637,7 +637,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       return reply.send({ success: true });
     }
 
-    await chatsStore.setRole(chatId, targetUserId, role);
+    await app.chatService.setRole(chatId, targetUserId, role);
 
     const systemMessage = await messagesStore.createMessage({
       clerkUserId: clerkUserId,
