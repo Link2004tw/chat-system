@@ -12,8 +12,12 @@ export function clerkWsAuth(fastify: FastifyInstance) {
         throw new Error("Missing token");
       }
 
+      // Verify with the same key material as the REST path: if
+      // CLERK_JWT_KEY (a PEM public key) is set, verify offline against it;
+      // otherwise fall back to Clerk's remote JWKS — the historical behavior.
       const response = (await verifyToken(token, {
         secretKey: process.env.CLERK_SECRET_KEY!,
+        jwtKey: process.env.CLERK_JWT_KEY || undefined,
       })) as { sub?: string; userId?: string };
 
       const clerkUserId = response.sub || response.userId;

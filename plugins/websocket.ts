@@ -88,11 +88,17 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
       const username = user.username || "Anonymous";
 
       const chat = (await chatsStore.getChatById(chatId)) as any;
+      // Membership gate: direct (DM), protected and private rooms must not
+      // leak history, media, presence or chat metadata to non-members.
+      // Public rooms stay open (mirrors the REST read path, which lets any
+      // authenticated user read/join them). Unknown chatIds are rejected.
       if (
-        chat?.access === "private" &&
-        !chat.participants.some((p: any) => p.user.userId === user.userId)
+        !chat ||
+        (chat.access !== "public" &&
+          !chat.participants.some((p: any) => p.user.userId === user.userId))
       ) {
         socket.close(1008, "Access denied to this chat");
+        return;
       }
 
       if (!chatClients.has(chatId))

@@ -186,6 +186,12 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     if (!chat) {
       return reply.code(404).send({ message: "Chat not found" });
     }
+    // Membership gate: only members may inspect a room's details. Public
+    // rooms stay visible to non-members (they can join freely), but DMs,
+    // private and protected rooms must not leak participant data.
+    if (!chatsStore.isUserInChat(chat, clerkUserId) && chat.access !== "public") {
+      throw app.httpErrors.forbidden("You are not a member of this chat");
+    }
     const chatInfo: any = { ...chat };
     const me = await usersStore.getUserByClerkId(clerkUserId);
     if (!me) {
@@ -201,7 +207,18 @@ export default async function chatIdRoutes(app: FastifyInstance) {
   });
 
   app.get<{ Params: { chatId: string } }>("/media", async (request) => {
+    const clerkUserId = await getCurrentUserId(request);
     const { chatId } = request.params;
+    const chat = await chatsStore.getChatById(chatId);
+    if (!chat) {
+      throw app.httpErrors.notFound("Chat not found");
+    }
+    // Membership gate: media (Cloudinary URLs + decrypted captions) is only
+    // served to members, for every access type. Non-members of public rooms
+    // can join first via POST /chats/:chatId/join.
+    if (!chatsStore.isUserInChat(chat, clerkUserId)) {
+      throw app.httpErrors.forbidden("You are not a member of this chat");
+    }
     const mediaMessages = await messagesStore.getMediaMessages(chatId);
     return mediaMessages;
   });
