@@ -3,7 +3,7 @@ import type { FastifyPluginAsync } from "fastify";
 import { WebSocket } from "ws";
 import { parseMentions } from "../services/mentions.js";
 import { getOrCreateUserById } from "../services/user.service.js";
-import { verifyToken } from "@clerk/fastify";
+import { clerkWsAuth } from "./ws-auth.js";
 import { uploadToCloudinary } from "../services/cloudinary.service.js";
 import { sendNewMessagePush } from "../services/push.service.js";
 import { chatsStore } from "../db/chats.store.js";
@@ -41,33 +41,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
     "/ws/chat",
     {
       websocket: true,
-      preValidation: [
-        async (request) => {
-          try {
-            const token = request.query.token;
-            if (!token) {
-              throw new Error("Missing token");
-            }
-
-            // Verify token and extract userId
-            const response = (await verifyToken(token, {
-              secretKey: process.env.CLERK_SECRET_KEY!,
-            })) as { sub?: string; userId?: string };
-
-            // Store userId in request for later use
-            const clerkUserId = response.sub || response.userId;
-
-            if (!clerkUserId) {
-              throw new Error("Invalid token: no userId found");
-            }
-
-            request.clerkUserId = clerkUserId;
-          } catch (err) {
-            console.error("WS auth error:", err);
-            throw fastify.httpErrors.unauthorized("Unauthorized");
-          }
-        },
-      ],
+      preValidation: [clerkWsAuth(fastify)],
     },
     async (socket: WebSocket, req) => {
       console.log("New WS connection");

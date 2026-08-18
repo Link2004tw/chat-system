@@ -7,25 +7,17 @@
 import fp from "fastify-plugin";
 import { WebSocket } from "ws";
 import type { FastifyInstance } from "fastify";
+import { sendToOpenClients } from "../utils/broadcast.js";
 
 const realtimePlugin = fp(async (fastify: FastifyInstance) => {
   const userListClients = new Map<string, Set<WebSocket>>();
 
   fastify.decorate("userListClients", userListClients);
   fastify.decorate("broadcastToUser", (userId: string, payload: unknown) => {
-    const json = JSON.stringify(payload);
     const clients = userListClients.get(userId);
+    if (!clients) return;
 
-    if (clients) {
-      for (const client of clients) {
-        if (client.readyState === WebSocket.OPEN) {
-          console.log("Sending WebSocket message to user:", userId, payload);
-          client.send(json);
-        } else {
-          console.log("WebSocket not open for user:", userId);
-        }
-      }
-    }
+    sendToOpenClients(clients, JSON.stringify(payload));
   });
 });
 

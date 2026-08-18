@@ -2,7 +2,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import { WebSocket } from "ws";
 import { getOrCreateUserById } from "../services/user.service.js";
-import { verifyToken } from "@clerk/fastify";
+import { clerkWsAuth } from "./ws-auth.js";
 import { chatsStore } from "../db/chats.store.js";
 
 export type ChatListBroadcast =
@@ -55,31 +55,7 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
     "/ws/chat-list",
     {
       websocket: true,
-      preValidation: [
-        async (request) => {
-          try {
-            const token = request.query.token;
-            if (!token) {
-              throw new Error("Missing token");
-            }
-
-            const response = (await verifyToken(token, {
-              secretKey: process.env.CLERK_SECRET_KEY!,
-            })) as { sub?: string; userId?: string };
-
-            const clerkUserId = response.sub || response.userId;
-
-            if (!clerkUserId) {
-              throw new Error("Invalid token: no userId found");
-            }
-
-            request.clerkUserId = clerkUserId;
-          } catch (err) {
-            console.error("WS auth error:", err);
-            throw fastify.httpErrors.unauthorized("Unauthorized");
-          }
-        },
-      ],
+      preValidation: [clerkWsAuth(fastify)],
     },
     async (socket: WebSocket, req) => {
       console.log("New chat list WS connection");
