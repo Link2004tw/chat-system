@@ -12,6 +12,7 @@ import { chatClients } from "../utils/broadcast.js";
 
 import type { BroadcastMessage, PresenceUser } from "./websocket/types.js";
 import { uploadFailureReason, chatListPreview, chatListMediaUrl } from "./websocket/helpers.js";
+import { FrameRateLimiter, tryAcquireSocket, releaseSocket } from "./websocket/rate-limit.js";
 export type { BroadcastMessage };
 
 // Server-side cap for files sent over the WebSocket upload path.
@@ -37,7 +38,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
   );
 
   // ── WebSocket route ──
-  fastify.get<{ Querystring: { token: string; chatId: string } }>(
+  fastify.get<{ Querystring: { chatId: string } }>(
     "/ws/chat",
     {
       websocket: true,
@@ -55,6 +56,17 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
         socket.close(1008, "Missing chatId or clerkUserId");
         return;
       }
+
+      // M6: cap concurrent sockets per user (a user flooding connections
+      // across many rooms would otherwise grow unbounded state + fan-out).
+      if (!tryAcquireSocket(clerkUserId, socket)) {
+        socket.close(1008, "Too many connections");
+        return;
+      }
+
+      // M6: per-socket frame budget for inbound text frames (typing, reads,
+      // messages). Binary frames stay bounded by the upload protocol itself.
+      const textLimiter = new FrameRateLimiter();
 
       // ── Handle incoming messages ──
       // Attach the message listener immediately (before the user/chat/history
@@ -177,6 +189,11 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
       const handleIncoming = async (raw: any, isBinary: boolean) => {
         try {
           if (!isBinary) {
+            if (!textLimiter.allow()) {
+              socket.close(1008, "Rate limit exceeded");
+              return;
+            }
+
             const data = JSON.parse(raw.toString()) as {
               type:
                 "message" | "edit" | "delete" | "file-start" | "file-progress" | "typing" | "read";
@@ -640,6 +657,8 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
       // ── Cleanup on close ──
       socket.on("close", async () => {
         pendingFile = null;
+
+        releaseSocket(clerkUserId, socket);
 
         const clients = chatClients.get(chatId);
         if (clients) {

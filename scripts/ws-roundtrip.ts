@@ -1,6 +1,7 @@
 // WS round-trip: connect to /ws/chat with a minted Clerk token, receive the
 // history replay + Welcome marker, send a message, and verify the broadcast
-// echo (with our pendingId) comes back.
+// echo (with our pendingId) comes back. The token travels in the
+// `Sec-WebSocket-Protocol` header (`chat, <jwt>`), never in the URL.
 //
 // Prereqs: backend running on localhost:3001 against CouchDB, E2E group
 // "E2E Cutover Room" exists (created by e2e-http.ts).
@@ -62,7 +63,7 @@ async function main() {
   const chatId = chat._id;
 
   console.log(`\nconnecting ws to chat ${chatId}…`);
-  const ws = new WebSocket(`${WS_BASE}/ws/chat?chatId=${chatId}&token=${alice}`);
+  const ws = new WebSocket(`${WS_BASE}/ws/chat?chatId=${chatId}`, ["chat", alice]);
 
   const history: string[] = [];
   let gotWelcome = false;
@@ -219,7 +220,7 @@ function authHeader(token: string): Record<string, string> {
 /** Opens a /ws/chat socket and resolves once the server has sent Welcome. */
 function openRoomSocket(chatId: string, token: string): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`${WS_BASE}/ws/chat?chatId=${chatId}&token=${token}`);
+    const ws = new WebSocket(`${WS_BASE}/ws/chat?chatId=${chatId}`, ["chat", token]);
     const timer = setTimeout(() => {
       ws.close();
       reject(new Error("timed out waiting for Welcome"));

@@ -73,9 +73,15 @@ await app.register(import("@fastify/cors"), {
   exposedHeaders: ["authorization"],
 });
 await app.register(clerkRelayPlugin);
-app.register(fastifySwaggerUi, {
-  routePrefix: "/docs",
-});
+
+// L1: the Swagger UI (and its /docs/json schema dump) is a dev/debug tool —
+// keep it out of production deployments, where it would advertise the full
+// API surface to anyone who probes the host.
+if (process.env.NODE_ENV !== "production") {
+  app.register(fastifySwaggerUi, {
+    routePrefix: "/docs",
+  });
+}
 
 app.register(import("@fastify/rate-limit"), {
   max: 100, // 100 requests

@@ -4,6 +4,7 @@ import { WebSocket } from "ws";
 import { getOrCreateUserById } from "../services/user.service.js";
 import { clerkWsAuth } from "./ws-auth.js";
 import { chatsStore } from "../db/chats.store.js";
+import { FrameRateLimiter, tryAcquireSocket, releaseSocket } from "./websocket/rate-limit.js";
 
 export type ChatListBroadcast =
   NewMessageNotification | UnreadCountUpdate | ChatUpdated | ChatDeleted | SystemMessagePayload;
@@ -51,7 +52,7 @@ interface SystemMessagePayload {
 
 const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
   // ── WebSocket route for chat list updates ──
-  fastify.get<{ Querystring: { token: string } }>(
+  fastify.get(
     "/ws/chat-list",
     {
       websocket: true,
@@ -66,6 +67,13 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
         socket.close(1008, "Missing clerkUserId");
         return;
       }
+
+      // M6: same per-user socket cap and per-socket frame budget as `/ws/chat`.
+      if (!tryAcquireSocket(clerkUserId, socket)) {
+        socket.close(1008, "Too many connections");
+        return;
+      }
+      const textLimiter = new FrameRateLimiter();
 
       // Get current user
       const user = await getOrCreateUserById(clerkUserId);
@@ -112,6 +120,11 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
       // Handle incoming messages (e.g., mark as read)
       socket.on("message", async (raw) => {
         try {
+          if (!textLimiter.allow()) {
+            socket.close(1008, "Rate limit exceeded");
+            return;
+          }
+
           const data = JSON.parse(raw.toString()) as {
             type: "mark-read";
             chatId: string;
@@ -142,6 +155,7 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
 
       // ── Cleanup on close ──
       socket.on("close", () => {
+        releaseSocket(clerkUserId, socket);
         const clients = fastify.userListClients.get(clerkUserId);
         if (clients) {
           clients.delete(socket);
