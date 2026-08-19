@@ -8,6 +8,7 @@ import messagesRoutes from "../messages/messages.route.js";
 import { requestsStore } from "../../db/requests.store.js";
 import type { BroadcastMessage } from "../../plugins/websocket.js";
 import { normalizeRoomName } from "../../utils/roomName.js";
+import { isValidImageUrl } from "../../utils/image-url.js";
 
 interface UpdateNameBody {
   name: string;
@@ -167,6 +168,14 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { currentUser, chatId } = await validateChatAndAdmin(request);
       const { pictureUrl } = request.body;
+
+      // M5: only store http(s) URLs ("" clears the picture). Junk or hostile
+      // schemes would otherwise be persisted and broadcast to every member.
+      if (typeof pictureUrl !== "string" || !isValidImageUrl(pictureUrl)) {
+        return reply
+          .code(400)
+          .send({ error: "pictureUrl must be an empty string or an http(s) URL" });
+      }
 
       const updatedChat = await app.chatService.setChatPicture(chatId, pictureUrl);
 

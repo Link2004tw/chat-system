@@ -5,6 +5,7 @@ import { chatsStore } from "../../db/chats.store.js";
 import { requestsStore } from "../../db/requests.store.js";
 import { usersStore } from "../../db/users.store.js";
 import { getOrCreateUserById } from "../../services/user.service.js";
+import { isValidImageUrl } from "../../utils/image-url.js";
 
 type AuthenticatedRequest = FastifyRequest & {
   userId: string; // we'll get it from clerk in preHandler
@@ -186,6 +187,13 @@ export default async function userRoutes(app: FastifyInstance) {
         updates.firstName = body.firstName.trim();
       }
       if (body.profileImageUrl !== undefined) {
+        // M5: only store http(s) URLs ("" clears the avatar). Junk or hostile
+        // schemes would otherwise be persisted and served to other clients.
+        if (!isValidImageUrl(body.profileImageUrl)) {
+          return reply.code(400).send({
+            error: "profileImageUrl must be an empty string or an http(s) URL",
+          });
+        }
         updates.profileImageUrl = body.profileImageUrl.trim();
       }
 

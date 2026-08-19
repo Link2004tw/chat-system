@@ -1,11 +1,22 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { verifyToken } from "@clerk/fastify";
 
 // Clerk's FAPI forbids sending both `Origin` (auto-set by browsers) and
 // `Authorization` headers together. On web the flutter SDK must therefore
 // not call Clerk directly — instead it sends these requests to us, and we
 // relay them server-to-server (no Origin header), where Authorization works.
+//
+// The relay is NOT a general-purpose proxy:
+//  - Only the browser SDK's own Frontend-API surface is forwarded
+//    (`/v1/client`, `/v1/me`, `/v1/instance`, `/v1/dev_browser`). Admin
+//    Backend-API endpoints (`/v1/users`, `/v1/sessions`, `/v1/instances`,
+//    ...) return 404 so this server can never be used as a stepping stone
+//    to Clerk's admin surface.
+//  - When an `authorization` header is present it must be a valid Clerk JWT
+//    (verified exactly like the REST/WS paths); anonymous bootstrap calls
+//    without a header still pass.
 //
 // NOTE: we use `node:https.request` rather than global `fetch` on purpose.
 // `fetch` (undici) prefers IPv6, and this host has no working IPv6 route, so
@@ -13,6 +24,19 @@ import type { FastifyInstance } from "fastify";
 // http(s) modules use Happy Eyeballs and fall back to IPv4.
 const CLERK_FRONTEND_API =
   process.env.CLERK_FRONTEND_API ?? "https://harmless-bunny-39.clerk.accounts.dev";
+
+const RELAY_PREFIX = "/api/clerk/v1/";
+
+// Paths the browser Clerk SDK legitimately hits on the Frontend API.
+// Anything else under /v1/* is the Backend API and must not be reachable
+// through the relay.
+const FRONTEND_PATH_PREFIXES = ["client", "me", "instance", "dev_browser"];
+
+function isAllowedFrontendPath(wildcard: string): boolean {
+  return FRONTEND_PATH_PREFIXES.some(
+    (prefix) => wildcard === prefix || wildcard.startsWith(`${prefix}/`),
+  );
+}
 
 interface UpstreamResponse {
   status: number;
@@ -121,6 +145,42 @@ async function forward(
   throw lastErr;
 }
 
+/**
+ * Relay gate — runs as an onRequest hook so it executes BEFORE the global
+ * @clerk/fastify preHandler middleware. Sending a reply here short-circuits
+ * the request: the middleware never sees the token and therefore cannot
+ * throw on a malformed one (which would surface as an unhandled 500).
+ */
+async function relayGate(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  const rawUrl = request.raw.url ?? "";
+  const queryIdx = rawUrl.indexOf("?");
+  const path = queryIdx >= 0 ? rawUrl.slice(0, queryIdx) : rawUrl;
+  const wildcard = path.startsWith(RELAY_PREFIX) ? path.slice(RELAY_PREFIX.length) : "";
+
+  // Gate 1: only the browser SDK's Frontend-API paths are relayable.
+  if (!isAllowedFrontendPath(wildcard)) {
+    request.log.warn({ wildcard }, "Clerk relay: disallowed path");
+    reply.code(404).send({ error: "Not found" });
+    return;
+  }
+
+  // Gate 2: a supplied authorization header must be a valid Clerk JWT.
+  const rawAuth = request.headers["authorization"];
+  if (rawAuth) {
+    const token = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
+    const jwt = token.startsWith("Bearer ") ? token.slice(7).trim() : token.trim();
+    try {
+      await verifyToken(jwt, {
+        secretKey: process.env.CLERK_SECRET_KEY!,
+        jwtKey: process.env.CLERK_JWT_KEY || undefined,
+      });
+    } catch (err) {
+      request.log.warn({ err }, "Clerk relay: invalid authorization header");
+      reply.code(401).send({ error: "Unauthorized" });
+    }
+  }
+}
+
 export default async function clerkRelayPlugin(app: FastifyInstance) {
   // Fastify has no default parser for urlencoded bodies; keep the raw string
   // so we can forward it verbatim to Clerk.
@@ -138,10 +198,11 @@ export default async function clerkRelayPlugin(app: FastifyInstance) {
   );
 
   app.all<{ Params: { "*": string } }>(
-    "/api/clerk/v1/*",
-    { bodyLimit: 10 * 1024 * 1024 },
+    `${RELAY_PREFIX}*`,
+    { bodyLimit: 10 * 1024 * 1024, onRequest: relayGate },
     async (request, reply) => {
       const wildcard = request.params["*"];
+
       const rawUrl = request.raw.url ?? "";
       const queryIdx = rawUrl.indexOf("?");
       const query = queryIdx >= 0 ? rawUrl.slice(queryIdx) : "";
