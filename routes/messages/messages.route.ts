@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
 import { chatsStore } from "../../db/chats.store.js";
 import { messagesStore } from "../../db/messages.store.js";
+import { notifyNewMessage } from "../../utils/broadcast.js";
 
 interface SendMessageBody {
   content: string;
@@ -148,4 +149,43 @@ export default async function messagesRoutes(app: FastifyInstance) {
       return reply.status(200).send(result);
     },
   );
+
+  // POST /chats/:chatId/messages/:messageId/forward — copy a message from
+  // this chat into [targetChatId] as a NEW message authored by the caller
+  // (tagged `forwardedFrom`). Enforces source + target membership and the
+  // target chat's send policy; broadcasts to the target exactly like a WS
+  // send (room frame + chat-list `new-message` + push).
+  app.post<{
+    Params: { chatId: string; messageId: string };
+    Body: { targetChatId?: string };
+  }>("/:messageId/forward", async (request, reply) => {
+    const clerkUserId = await getCurrentUserId(request);
+    const { chatId, messageId } = request.params;
+    const targetChatId = request.body?.targetChatId;
+
+    if (typeof targetChatId !== "string" || !targetChatId.trim()) {
+      throw app.httpErrors.badRequest("targetChatId is required");
+    }
+
+    const message = await messagesStore.forwardMessage({
+      messageId,
+      sourceChatId: chatId,
+      targetChatId: targetChatId.trim(),
+      clerkUserId,
+    });
+
+    const target = await chatsStore.getChatById(targetChatId.trim());
+    if (target) {
+      await notifyNewMessage(
+        app,
+        target,
+        message,
+        message.content,
+        message.mentions ?? [],
+        message.mentionAll ?? false,
+      );
+    }
+
+    return reply.status(201).send(message);
+  });
 }

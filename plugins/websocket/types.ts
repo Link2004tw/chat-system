@@ -31,6 +31,12 @@ export interface ChatMessageBroadcast {
   seenBy?: { userId: string; username: string }[];
   mentions?: { userId: string; username: string }[];
   mentionAll?: boolean;
+  forwardedFrom?: {
+    chatId: string;
+    messageId: string;
+    authorId: string;
+    username: string;
+  } | null;
 }
 
 /** Read-receipt broadcast: who read up to which message, in a room. */

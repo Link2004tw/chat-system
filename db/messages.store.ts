@@ -61,6 +61,13 @@ export interface MessageView {
   fileSize: number;
   cloudinaryPublicId: string | null;
   caption: string | null; // decrypted
+  /** Forward provenance — a copy of a message from another chat. */
+  forwardedFrom: {
+    chatId: string;
+    messageId: string;
+    authorId: string;
+    username: string;
+  } | null;
   /** Readers who have seen this message — derived from member read cursors
    * (`lastReadAt >= createdAt`). Only populated on the author's own
    * messages (and only when the requester is the author); empty otherwise.
@@ -181,6 +188,7 @@ async function toMessageView(
     fileSize: doc.fileSize,
     cloudinaryPublicId: doc.cloudinaryPublicId,
     caption,
+    forwardedFrom: doc.forwardedFrom ?? null,
     seenBy,
     mentions: doc.mentions ?? [],
     mentionAll: doc.mentionAll ?? false,
@@ -224,6 +232,13 @@ export interface CreateMessageInput {
   /** Resolved @mentions (server-side); `mentionAll` when `@all` present. */
   mentions?: { userId: string; username: string }[];
   mentionAll?: boolean;
+  /** Forward provenance — set when this message is a copy from another chat. */
+  forwardedFrom?: {
+    chatId: string;
+    messageId: string;
+    authorId: string;
+    username: string;
+  } | null;
 }
 
 export class MessagesStore {
@@ -421,6 +436,79 @@ export class MessagesStore {
   }
 
   /**
+   * Forwards a message from the source chat into [targetChatId] as a NEW
+   * message authored by [clerkUserId]. Copies the decrypted text (re-encrypted
+   * on write) or the media metadata (Cloudinary URL + public id, no
+   * re-upload), tags it `forwardedFrom` for the "Forwarded from …" label, and
+   * bumps the target chat's lastMessage like any other send. Enforces source +
+   * target membership and the target chat's send policy.
+   */
+  async forwardMessage({
+    messageId,
+    sourceChatId,
+    targetChatId,
+    clerkUserId,
+  }: {
+    messageId: string;
+    sourceChatId: string;
+    targetChatId: string;
+    clerkUserId: string;
+  }): Promise<MessageView> {
+    const author = await usersStore.getOrCreateUserByClerkId(clerkUserId);
+    const [sourceChat, targetChat] = await Promise.all([
+      chatsStore.getChatById(sourceChatId),
+      chatsStore.getChatById(targetChatId),
+    ]);
+    if (!sourceChat) throw new Error("Source chat not found");
+    if (!targetChat) throw new Error("Target chat not found");
+    if (!chatsStore.isUserInChat(sourceChat, author.userId)) {
+      throw new Error("You are not a member of the source chat");
+    }
+    if (!chatsStore.isUserInChat(targetChat, author.userId)) {
+      throw new Error("You are not a member of the target chat");
+    }
+    const denied = chatsStore.sendMessageDeniedReason(targetChat, author.userId);
+    if (denied) throw new Error(denied);
+
+    const doc = await messageDocById(messageId);
+    if (!doc || doc.chatId !== sourceChatId) {
+      throw new Error("Message not found in the source chat");
+    }
+    const contentType: MessageContentType = doc.contentType;
+    if (doc.isDeleted || doc.event) {
+      throw new Error("This message cannot be forwarded");
+    }
+    const isText = contentType === "text" || contentType === "system";
+    if (!isText && !["image", "file", "video", "audio"].includes(contentType)) {
+      throw new Error("This message cannot be forwarded");
+    }
+
+    const { content, caption } = decryptForView(doc);
+    const sourceAuthor = await usersStore.getUserPublicProfile(doc.authorId);
+
+    const input: CreateMessageInput = isText
+      ? { chatId: targetChatId, clerkUserId, content, contentType: "text" }
+      : {
+            chatId: targetChatId,
+            clerkUserId,
+            content,
+            contentType,
+            mimeType: doc.mimeType,
+            fileSize: doc.fileSize,
+            cloudinaryPublicId: doc.cloudinaryPublicId,
+            fileName: doc.fileName,
+            caption,
+          };
+    input.forwardedFrom = {
+      chatId: doc.chatId,
+      messageId: doc._id,
+      authorId: doc.authorId,
+      username: sourceAuthor?.username ?? "",
+    };
+    return this.createMessage(input);
+  }
+
+  /**
    * Creates a message: verifies membership + send permission, encrypts text /
    * system content (or the caption for media), writes the message and bumps
    * the chat's lastMessage (two writes; the soft-delete path repairs
@@ -442,6 +530,7 @@ export class MessagesStore {
       bumpLastMessage = true,
       mentions,
       mentionAll,
+      forwardedFrom,
     } = input;
 
     if (!content?.trim()) throw new Error("Message content cannot be empty");
@@ -469,6 +558,7 @@ export class MessagesStore {
       createdAt: now,
       mentions: mentions ?? [],
       mentionAll: mentionAll ?? false,
+      forwardedFrom: forwardedFrom ?? null,
     };
     let stored: Record<string, unknown>;
     if (contentType === "text" || contentType === "system") {

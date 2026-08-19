@@ -2,7 +2,14 @@
 // chat-list (`broadcastToUser`) sockets. Both fan out over their own client
 // registry; only the serialization + send-to-open loop is shared.
 import { WebSocket } from "ws";
+import type { FastifyInstance } from "fastify";
 import type { BroadcastMessage } from "../plugins/websocket.js";
+import type { ChatMessageBroadcast } from "../plugins/websocket/types.js";
+import { chatListPreview, chatListMediaUrl } from "../plugins/websocket/helpers.js";
+import { sendNewMessagePush } from "../services/push.service.js";
+import { chatsStore } from "../db/chats.store.js";
+import type { ChatView } from "../db/chats.store.js";
+import type { MessageView } from "../db/messages.store.js";
 
 export const chatClients = new Map<string, Set<WebSocket>>();
 
@@ -20,4 +27,92 @@ export function broadcastToChat(chatId: string, payload: BroadcastMessage) {
   if (!clients) return;
 
   sendToOpenClients(clients, JSON.stringify(payload));
+}
+
+/**
+ * Fans out a newly created message exactly like the WS text path:
+ * 1. `message` frame to the room's open `/ws/chat` sockets,
+ * 2. FCM push to the participants (no-op until Firebase is configured),
+ * 3. a `new-message` chat-list notification (unread + mentioned counts) to
+ *    every participant's `/ws/chat-list` socket.
+ *
+ * Shared by the WS send/file paths and the REST forward route so the room
+ * frame, chat-list previews and push stay identical everywhere.
+ */
+export async function notifyNewMessage(
+  app: FastifyInstance,
+  chat: ChatView,
+  created: MessageView,
+  rawContent: string,
+  mentions: { userId: string; username: string }[],
+  mentionAll: boolean,
+  pendingId?: string,
+): Promise<void> {
+  const author = created.author;
+  const isText = created.contentType === "text" || created.contentType === "system";
+
+  const payload: ChatMessageBroadcast = {
+    type: "message",
+    messageId: created._id.toString(),
+    pendingId,
+    content: rawContent,
+    contentType: created.contentType,
+    author: {
+      _id: author?._id?.toString() ?? "",
+      username: author?.username ?? "",
+      profileImageUrl: author?.profileImageUrl,
+      userId: author?.userId ?? "unknown",
+    },
+    replyTo: created.replyTo?._id ?? null,
+    createdAt: new Date(created.createdAt).getTime(),
+    ...(isText
+      ? {}
+      : {
+          fileName: created.fileName,
+          mimeType: created.mimeType,
+          fileSize: created.fileSize,
+          caption: created.caption || null,
+        }),
+    mentions,
+    mentionAll,
+    ...(created.forwardedFrom ? { forwardedFrom: created.forwardedFrom } : {}),
+  };
+  broadcastToChat(chat._id, payload);
+
+  const participantClerkIds = chat.participants.map((p) => p.user.userId);
+  void sendNewMessagePush(
+    {
+      chatId: chat._id,
+      chatName: chat.name || "Chat",
+      senderClerkId: author?.userId ?? "",
+      senderName: author?.username ?? "",
+      content: chatListPreview(created),
+      mentionedClerkIds: mentionAll ? participantClerkIds : mentions.map((m) => m.userId),
+    },
+    participantClerkIds,
+  );
+
+  for (const participant of chat.participants) {
+    const userId = participant.user.userId;
+    const [unreadCount, mentionedCount] = await Promise.all([
+      chatsStore.getUnreadCountForUser(chat._id, userId),
+      chatsStore.getUnreadMentionedCountForUser(chat._id, userId),
+    ]);
+    app.broadcastToUser(userId, {
+      type: "new-message",
+      chatId: chat._id,
+      lastMessage: {
+        content: chatListPreview(created),
+        contentType: created.contentType,
+        mediaUrl: chatListMediaUrl(created),
+        author: {
+          _id: author?._id?.toString() ?? "",
+          username: author?.username ?? "",
+        },
+        createdAt: new Date(created.createdAt).getTime(),
+      },
+      unreadCount,
+      mentionedCount,
+    });
+  }
 }

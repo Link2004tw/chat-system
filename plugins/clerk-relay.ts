@@ -1,6 +1,7 @@
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { importJWK, jwtVerify, type JWK } from "jose";
 import { verifyToken } from "@clerk/fastify";
 
 // Clerk's FAPI forbids sending both `Origin` (auto-set by browsers) and
@@ -30,7 +31,7 @@ const RELAY_PREFIX = "/api/clerk/v1/";
 // Paths the browser Clerk SDK legitimately hits on the Frontend API.
 // Anything else under /v1/* is the Backend API and must not be reachable
 // through the relay.
-const FRONTEND_PATH_PREFIXES = ["client", "me", "instance", "dev_browser"];
+const FRONTEND_PATH_PREFIXES = ["client", "me", "instance", "dev_browser", "health", "environment", "organizations"];
 
 function isAllowedFrontendPath(wildcard: string): boolean {
   return FRONTEND_PATH_PREFIXES.some(
@@ -60,6 +61,83 @@ const TRANSIENT_CODES = new Set([
   "EPIPE",
   "EAI_AGAIN",
 ]);
+
+// The Flutter SDK authenticates most Frontend-API calls with Clerk *client*
+// tokens (short-lived JWTs signed by the instance key whose payload is
+// `{ id, rotating_token }`, no `kid`). Those are not session tokens, so
+// @clerk/fastify's `verifyToken` rejects them (no kid → no JWKS match) even
+// though the signature is valid. We therefore fall back to signature-only
+// verification against the instance's well-known JWKS, which accepts both
+// session and client tokens while still rejecting anything not signed by
+// Clerk. The JWKS is fetched with node:https (not global fetch — undici
+// prefers IPv6, which this host lacks) and cached for 5 minutes.
+const JWKS_URL = `${CLERK_FRONTEND_API}/.well-known/jwks.json`;
+const JWKS_TTL_MS = 5 * 60 * 1000;
+let jwksCache: { keys: JWK[]; fetchedAt: number } | undefined;
+
+function fetchJwks(): Promise<{ keys: JWK[] }> {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      JWKS_URL,
+      { family: 4, method: "GET" },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+    );
+    req.setTimeout(CONNECT_TIMEOUT_MS, () => {
+      req.destroy(new Error("Relay JWKS fetch timed out"));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function getJwksKeys(): Promise<JWK[]> {
+  if (jwksCache && Date.now() - jwksCache.fetchedAt < JWKS_TTL_MS) {
+    return jwksCache.keys;
+  }
+  const { keys } = await fetchJwks();
+  jwksCache = { keys, fetchedAt: Date.now() };
+  return keys;
+}
+
+async function hasValidClerkSignature(token: string): Promise<boolean> {
+  for (const jwk of await getJwksKeys()) {
+    try {
+      const key = await importJWK(jwk);
+      await jwtVerify(token, key, { algorithms: ["RS256", "ES256"] });
+      return true;
+    } catch {
+      // Try the next key (instances normally have exactly one).
+    }
+  }
+  return false;
+}
+
+// Gate 2: a supplied authorization header must be a valid Clerk JWT. Session
+// tokens are verified with full claims; anything else (e.g. client tokens)
+// must still be signed by Clerk, so reject only unsigned/garbage tokens.
+async function isClerkJwt(token: string): Promise<boolean> {
+  try {
+    await verifyToken(token, {
+      secretKey: process.env.CLERK_SECRET_KEY!,
+      jwtKey: process.env.CLERK_JWT_KEY || undefined,
+    });
+    return true;
+  } catch {
+    // Not a session token (e.g. a client token with no `kid`) — verify the
+    // signature instead so the request can still be relayed to Clerk.
+  }
+  return hasValidClerkSignature(token);
+}
 
 function forwardOnce(
   method: string,
@@ -169,13 +247,8 @@ async function relayGate(request: FastifyRequest, reply: FastifyReply): Promise<
   if (rawAuth) {
     const token = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
     const jwt = token.startsWith("Bearer ") ? token.slice(7).trim() : token.trim();
-    try {
-      await verifyToken(jwt, {
-        secretKey: process.env.CLERK_SECRET_KEY!,
-        jwtKey: process.env.CLERK_JWT_KEY || undefined,
-      });
-    } catch (err) {
-      request.log.warn({ err }, "Clerk relay: invalid authorization header");
+    if (!(await isClerkJwt(jwt))) {
+      request.log.warn({}, "Clerk relay: invalid authorization header");
       reply.code(401).send({ error: "Unauthorized" });
     }
   }
