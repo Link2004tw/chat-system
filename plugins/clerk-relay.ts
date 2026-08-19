@@ -31,7 +31,7 @@ const RELAY_PREFIX = "/api/clerk/v1/";
 // Paths the browser Clerk SDK legitimately hits on the Frontend API.
 // Anything else under /v1/* is the Backend API and must not be reachable
 // through the relay.
-const FRONTEND_PATH_PREFIXES = ["client", "me", "instance", "dev_browser"];
+const FRONTEND_PATH_PREFIXES = ["client", "me", "instance", "dev_browser", "health", "environment", "organizations"];
 
 function isAllowedFrontendPath(wildcard: string): boolean {
   return FRONTEND_PATH_PREFIXES.some(

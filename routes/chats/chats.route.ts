@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
 import dmRoutes from "./dm.route.js";
 import chatIdRoutes from "./chatId.route.js";
+import inviteRoutes from "./invite.route.js";
 import { normalizeRoomName } from "../../utils/roomName.js";
 
 // Types for request bodies/params (great TS practice!)
@@ -105,4 +106,5 @@ export default async function chatRoutes(app: FastifyInstance) {
 
   app.register(dmRoutes, { prefix: "/dm" });
   app.register(chatIdRoutes, { prefix: "/:chatId" });
+  app.register(inviteRoutes);
 }

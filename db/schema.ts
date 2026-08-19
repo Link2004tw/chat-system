@@ -184,6 +184,16 @@ export const MessageDocSchema = z
     fileSize: z.number(),
     cloudinaryPublicId: z.string().nullable(),
     caption: z.string().nullable(),
+    /** Forward provenance — a copy of a message from another chat. */
+    forwardedFrom: z
+      .object({
+        chatId: z.string(),
+        messageId: z.string(),
+        authorId: z.string(),
+        username: z.string(),
+      })
+      .nullable()
+      .optional(),
     /** Resolved @mentions (server-side on send): members mentioned by name.
      * `mentionAll` is true when the content contained `@all`. Both default
      * so legacy docs parse unchanged. */

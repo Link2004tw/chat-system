@@ -27,6 +27,7 @@ const COUCH_INDEXES: Record<string, { name: string; fields: string[] }[]> = {
   chat_chats: [
     { name: "by-name", fields: ["name"] },
     { name: "by-access", fields: ["access"] },
+    { name: "by-invite-code", fields: ["inviteCode"] },
   ],
   chat_messages: [
     { name: "by-chat-created", fields: ["chatId", "isDeleted", "createdAt", "_id"] },

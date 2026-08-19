@@ -5,13 +5,12 @@ import { parseMentions } from "../services/mentions.js";
 import { getOrCreateUserById } from "../services/user.service.js";
 import { clerkWsAuth } from "./ws-auth.js";
 import { uploadToCloudinary } from "../services/cloudinary.service.js";
-import { sendNewMessagePush } from "../services/push.service.js";
 import { chatsStore } from "../db/chats.store.js";
 import { messagesStore, type MessageView } from "../db/messages.store.js";
-import { chatClients } from "../utils/broadcast.js";
+import { chatClients, notifyNewMessage } from "../utils/broadcast.js";
 
 import type { BroadcastMessage, PresenceUser } from "./websocket/types.js";
-import { uploadFailureReason, chatListPreview, chatListMediaUrl } from "./websocket/helpers.js";
+import { uploadFailureReason } from "./websocket/helpers.js";
 import { FrameRateLimiter, tryAcquireSocket, releaseSocket } from "./websocket/rate-limit.js";
 export type { BroadcastMessage };
 
@@ -175,6 +174,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             seenBy: msg.seenBy,
             mentions: msg.mentions,
             mentionAll: msg.mentionAll,
+            ...(msg.forwardedFrom ? { forwardedFrom: msg.forwardedFrom } : {}),
           } satisfies BroadcastMessage),
         );
       }
@@ -313,75 +313,15 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                 })) as any;
                 console.log(createdMessage);
 
-                const broadcastPayload: BroadcastMessage = {
-                  type: "message",
-                  messageId: createdMessage._id.toString(),
-                  pendingId: data.pendingId,
-                  content: data.content,
-                  mentions: createdMessage.mentions ?? [],
-                  mentionAll: createdMessage.mentionAll ?? false,
-
-                  author: {
-                    _id: createdMessage.author._id.toString(),
-                    username: createdMessage.author.username,
-                    profileImageUrl: createdMessage.author.profileImageUrl,
-                    userId: createdMessage.author.userId ?? "unknown",
-                  },
-                  replyTo: createdMessage.replyTo?._id ?? null,
-                  createdAt: new Date(createdMessage.createdAt).getTime(),
-                  contentType: createdMessage.contentType,
-                };
-
-                fastify.broadcastToChat(chatId, broadcastPayload);
-
-                // FCM push to the other participants (no-op until Firebase
-                // is configured). Mentioned users get a `mention` flag so the
-                // notification can say "mentioned you".
-                const participantClerkIds = chat?.participants.map((p: any) => p.user.userId) ?? [];
-                void sendNewMessagePush(
-                  {
-                    chatId,
-                    chatName: chat?.name || "Chat",
-                    senderClerkId: clerkUserId!,
-                    senderName: createdMessage.author.username,
-                    content: data.content!,
-                    mentionedClerkIds: mentionAll
-                      ? participantClerkIds
-                      : mentions.map((m) => m.userId),
-                  },
-                  participantClerkIds,
+                await notifyNewMessage(
+                  fastify,
+                  chat,
+                  createdMessage,
+                  data.content!,
+                  mentions,
+                  mentionAll,
+                  data.pendingId,
                 );
-
-                if (chat) {
-                  console.log("Broadcasting new-message notifications");
-                  for (const participant of chat.participants) {
-                    const userId = participant.user.userId;
-
-                    const [unreadCount, mentionedCount] = await Promise.all([
-                      chatsStore.getUnreadCountForUser(chatId, participant.user.userId),
-                      chatsStore.getUnreadMentionedCountForUser(chatId, participant.user.userId),
-                    ]);
-                    fastify.broadcastToUser(userId, {
-                      type: "new-message",
-                      chatId,
-                      lastMessage: {
-                        content: chatListPreview(createdMessage),
-                        contentType: createdMessage.contentType,
-                        mediaUrl: chatListMediaUrl(createdMessage),
-                        author: {
-                          _id: createdMessage.author._id.toString(),
-                          username: createdMessage.author.username,
-                        },
-                        createdAt: new Date(createdMessage.createdAt).getTime(),
-                      },
-                      unreadCount: unreadCount,
-                      mentionedCount,
-                    });
-                    console.log("Notification sent to user:", userId);
-                  }
-                } else {
-                  console.log("chat was not found");
-                }
                 break;
               }
 
@@ -565,23 +505,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                   cloudinaryPublicId: public_id,
                   caption: pendingFile.caption,
                 });
-                fastify.broadcastToChat(chatId, {
-                  type: "message",
-                  messageId: message._id.toString(),
-                  content: url,
-                  contentType: message.contentType,
-                  fileName: pendingFile.name,
-                  mimeType: pendingFile.mime,
-                  author: {
-                    _id: user._id.toString(),
-                    username: user.username!,
-                    profileImageUrl: user.profileImageUrl,
-                    userId: clerkUserId,
-                  },
-                  createdAt: Date.now(),
-                  replyTo: pendingFile.replyTo,
-                  caption: message.caption || null,
-                });
+                await notifyNewMessage(fastify, chat, message, url, [], false);
                 socket.send(
                   JSON.stringify({
                     type: "file-complete",
@@ -590,44 +514,6 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                   }),
                 );
                 pendingFile = null;
-
-                // FCM push for media messages (no-op until Firebase is
-                // configured).
-                void sendNewMessagePush(
-                  {
-                    chatId,
-                    chatName: chat?.name || "Chat",
-                    senderClerkId: clerkUserId,
-                    senderName: user.username!,
-                    content: chatListPreview(message),
-                  },
-                  chat?.participants.map((p: any) => p.user.userId) ?? [],
-                );
-
-                // Chat-list notification so every participant's list updates
-                // live (mirrors the text-message path; the media path was
-                // missing it, so image/file previews only appeared on refetch).
-                for (const participant of chat?.participants ?? []) {
-                  const unreadCount = await chatsStore.getUnreadCountForUser(
-                    chatId,
-                    participant.user.userId,
-                  );
-                  fastify.broadcastToUser(participant.user.userId, {
-                    type: "new-message",
-                    chatId,
-                    lastMessage: {
-                      content: chatListPreview(message),
-                      contentType: message.contentType,
-                      mediaUrl: chatListMediaUrl(message),
-                      author: {
-                        _id: user._id.toString(),
-                        username: user.username!,
-                      },
-                      createdAt: new Date(message.createdAt).getTime(),
-                    },
-                    unreadCount,
-                  });
-                }
               } catch (err: any) {
                 pendingFile = null;
                 console.error("File upload failed:", { chatId, fileName, size, mime }, err);

@@ -834,6 +834,26 @@ export class ChatsStore {
     return this.patchChat(chatId, patch);
   }
 
+  /** Sets (or clears, when [code] is null) the room's invite code. */
+  async setInviteCode(chatId: string, code: string | null): Promise<ChatView> {
+    return this.patchChat(chatId, {
+      inviteCode: code,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  /** Finds the chat holding [code] via the `by-invite-code` index, or null. */
+  async getChatByInviteCode(code: string): Promise<ChatView | null> {
+    const res = await chats().find({
+      selector: { inviteCode: code },
+      fields: ["_id"],
+      limit: 1,
+      use_index: "by-invite-code",
+    });
+    if (res.docs.length === 0) return null;
+    return this.toChatView(res.docs[0]!._id);
+  }
+
   /** Updates the send policy (admin only). */
   async updateChatSendPolicy(chatId: string, canSendMessages: ChatSendPolicy): Promise<ChatView> {
     return this.patchChat(chatId, {

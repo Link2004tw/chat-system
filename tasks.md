@@ -561,3 +561,32 @@ Decisions (implemented):
 | 4 | ✅ Unread-mention count | `getUnreadMentionedCountForUser` + `mentionedCount` on `/chats/all`, `new-message`, `unread-update` (read + chat-list paths) | High | Medium |
 | 5 | ✅ Edit re-parse | Edit case re-runs `parseMentions` against current members and stores the fresh list | Low | Medium |
 | 6 | ✅ Smoke test + tsc | `scripts/smoke-messages.ts` "Mentions…" section: resolution (case/self/unknowns/boundaries), `@all` flag, round-trip via `getMessages`, unread-mentioned counts + reset after reading. `tsc --noEmit` clean. (Run only against a throwaway CouchDB — `resetCouch()`!) | High | Medium |
+
+## Phase 14 — Invite links + message forwards — ✅ Done (2026-08-19)
+Decisions (implemented):
+- **Invite links:** server-generated `crypto.randomUUID()` code stored on the
+  chat doc (`inviteCode`, already in the schema). Admin-only create/revoke.
+  `GET /chats/invite/:code` previews `{chatId,name,access,participantCount}`
+  for any signed-in user (no participant leak); `POST /chats/invite/:code/join`
+  adds the caller as `member`, bypassing the public-only / protected-approval
+  gates. Unknown/missing code → 404. Link share format is app-side (deep link
+  `…/join/<code>` + pasteable code; see Flutter Phase 12).
+- **Forwards:** `POST /chats/:chatId/messages/:messageId/forward` with body
+  `{ targetChatId }` — validates source + target membership and the target's
+  send policy (`sendMessageDeniedReason`), then copies the message into the
+  target chat (text re-encrypted on write; media reuses the Cloudinary URL +
+  metadata, no re-upload). Marks `forwardedFrom: {chatId,messageId,authorId,
+  username}` so clients render a "Forwarded from …" tag. Broadcast mirrors the
+  WS text-message path (room `message` + per-participant `new-message` + push)
+  via a shared `notifyNewMessage` helper extracted into `utils/broadcast.ts`.
+- **Known limitation (by choice):** forwarded text keeps the *source* chat's
+  dictionary codes verbatim; meanings may not resolve in the target chat.
+
+| # | Title | Description | Priority | Difficulty |
+|---|-------|-------------|----------|------------|
+| 1 | ✅ `by-invite-code` index + store methods | `db/couch.ts` `chat_chats` index `by-invite-code`; `chatsStore.setInviteCode` (reuses `patchChat`) + `chatsStore.getChatByInviteCode` (Mango by code) | High | Medium |
+| 2 | ✅ Invite-link routes | `routes/chats/invite.route.ts` registered under `/chats`: `POST /:chatId/invite-link` (admin, non-DM), `DELETE /:chatId/invite-link`, `GET /invite/:code`, `POST /invite/:code/join` (system message + `invited` broadcasts, `cache.invalidateChat`) | High | Medium |
+| 3 | ✅ `forwardedFrom` field | `db/schema.ts` `MessageDocSchema.forwardedFrom` (nullable), `MessageView`/`toMessageView`, `ChatMessageBroadcast` + WS history replay serialization | High | Easy |
+| 4 | ✅ `messagesStore.forwardMessage` | Validate source/target + `sendMessageDeniedReason`; copy text (decrypt→re-encrypt) or media (URL + mime/fileSize/publicId/fileName + caption); store `forwardedFrom`; bump target `lastMessage` | High | Medium |
+| 5 | ✅ Forward route + broadcast helper | `POST /chats/:chatId/messages/:messageId/forward`; `notifyNewMessage(app, chatId, message)` in `utils/broadcast.ts` — room `message` frame + per-participant `new-message` (unread/mentioned) + FCM push; WS text/media paths refactored to reuse it | High | Medium |
+| 6 | ✅ Smoke test + tsc | `scripts/smoke-messages.ts` invite-link section (create/revoke/preview/join-by-code, duplicate join, 404, non-admin denied) + forward section (text + media, cross-chat, can-send denial). `tsc --noEmit` clean. (Throwaway CouchDB — `resetCouch()`!) | High | Medium |

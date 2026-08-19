@@ -347,6 +347,128 @@ async function main() {
     (await chatsStore.getUnreadMentionedCountForUser(dm._id, "user_bob")) === 0,
   );
 
+  console.log("Invite links…");
+  const group = await chatsStore.createGroupChat({
+    creatorId: "user_alice",
+    name: "Invite Link Room",
+    memberIds: [],
+    access: "private",
+  });
+  const code = "invite-code-123";
+  await chatsStore.setInviteCode(group._id, code);
+  const byCode = await chatsStore.getChatByInviteCode(code);
+  check(
+    "getChatByInviteCode finds the room by code",
+    byCode?._id === group._id && byCode?.inviteCode === code,
+    JSON.stringify({ byCode: byCode?._id, invite: byCode?.inviteCode }),
+  );
+  check("unknown code returns null", (await chatsStore.getChatByInviteCode("nope")) === null);
+  await chatsStore.setInviteCode(group._id, null);
+  check(
+    "revoked code no longer resolves",
+    (await chatsStore.getChatByInviteCode(code)) === null,
+  );
+
+  console.log("Forwards…");
+  const fwd = await messagesStore.createMessage({
+    chatId: dm._id,
+    clerkUserId: "user_alice",
+    content: "forward me",
+  });
+  const target = await chatsStore.createGroupChat({
+    creatorId: "user_alice",
+    name: "Forward Target",
+    memberIds: ["user_bob"],
+    access: "private",
+  });
+  const forwarded = await messagesStore.forwardMessage({
+    messageId: fwd._id,
+    sourceChatId: dm._id,
+    targetChatId: target._id,
+    clerkUserId: "user_alice",
+  });
+  check(
+    "text forwarded into the target chat as a new message",
+    forwarded.chat === target._id &&
+      forwarded.content === "forward me" &&
+      forwarded.author.userId === "user_alice",
+    JSON.stringify([forwarded.chat, forwarded.content, forwarded.author.userId]),
+  );
+  check(
+    "forwardedFrom tags the original chat + message + author",
+    forwarded.forwardedFrom?.chatId === dm._id &&
+      forwarded.forwardedFrom?.messageId === fwd._id &&
+      forwarded.forwardedFrom?.authorId === "user_alice" &&
+      forwarded.forwardedFrom?.username === "alice",
+    JSON.stringify(forwarded.forwardedFrom),
+  );
+  check(
+    "forwarded message appears in target history with provenance",
+    (await messagesStore.getMessages(target._id, 50)).messages.some(
+      (m) => m._id === forwarded._id && m.forwardedFrom?.messageId === fwd._id,
+    ),
+  );
+
+  const mediaForward = await messagesStore.forwardMessage({
+    messageId: media._id,
+    sourceChatId: dm._id,
+    targetChatId: target._id,
+    clerkUserId: "user_bob",
+  });
+  check(
+    "media forwarded with URL + caption + publicId, no re-upload",
+    mediaForward.contentType === "image" &&
+      mediaForward.content === media.content &&
+      mediaForward.caption === "look at this" &&
+      mediaForward.cloudinaryPublicId === "photo" &&
+      mediaForward.fileName === "photo.jpg",
+    JSON.stringify([mediaForward.contentType, mediaForward.content, mediaForward.caption]),
+  );
+
+  const privateSource = await chatsStore.createGroupChat({
+    creatorId: "user_alice",
+    name: "Private Source",
+    memberIds: [],
+    access: "private",
+  });
+  const srcMsg = await messagesStore.createMessage({
+    chatId: privateSource._id,
+    clerkUserId: "user_alice",
+    content: "secret",
+  });
+  let forwardBlocked = false;
+  try {
+    await messagesStore.forwardMessage({
+      messageId: srcMsg._id,
+      sourceChatId: privateSource._id,
+      targetChatId: target._id,
+      clerkUserId: "user_bob",
+    });
+  } catch {
+    forwardBlocked = true;
+  }
+  check("non-member of source chat cannot forward", forwardBlocked);
+
+  const locked = await chatsStore.createGroupChat({
+    creatorId: "user_bob",
+    name: "Admins Only",
+    memberIds: ["user_alice"],
+    access: "private",
+    canSendMessages: "admins",
+  });
+  let sendPolicyBlocked = false;
+  try {
+    await messagesStore.forwardMessage({
+      messageId: fwd._id,
+      sourceChatId: dm._id,
+      targetChatId: locked._id,
+      clerkUserId: "user_alice",
+    });
+  } catch {
+    sendPolicyBlocked = true;
+  }
+  check("forward respects the target chat's send policy", sendPolicyBlocked);
+
   console.log(failures === 0 ? "\nAll smoke checks passed ✓" : `\n${failures} check(s) failed ✗`);
   process.exit(failures === 0 ? 0 : 1);
 }
