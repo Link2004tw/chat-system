@@ -591,7 +591,7 @@ Decisions (implemented):
 | 5 | ✅ Forward route + broadcast helper | `POST /chats/:chatId/messages/:messageId/forward`; `notifyNewMessage(app, chatId, message)` in `utils/broadcast.ts` — room `message` frame + per-participant `new-message` (unread/mentioned) + FCM push; WS text/media paths refactored to reuse it | High | Medium |
 | 6 | ✅ Smoke test + tsc | `scripts/smoke-messages.ts` invite-link section (create/revoke/preview/join-by-code, duplicate join, 404, non-admin denied) + forward section (text + media, cross-chat, can-send denial). `tsc --noEmit` clean. (Throwaway CouchDB — `resetCouch()`!) | High | Medium |
 
-## Phase 15 — Friend request notifications (chat-list events) — in progress
+## Phase 15 — Friend request notifications (chat-list events) — ✅ done
 Decisions (confirmed):
 - **In-app realtime only** — no FCM push for now.
 - New `ChatListBroadcast` events: `friend-request` → the **recipient** when a
@@ -603,7 +603,15 @@ Decisions (confirmed):
 
 | # | Title | Description | Priority | Difficulty |
 |---|-------|-------------|----------|------------|
-| 1 | `acceptFriendRequest` returns the sender | `db/requests.store.ts`: return `{ success, from }` (the original sender's clerkId) so the route can notify them | High | Easy |
-| 2 | `ChatListBroadcast` event types | `types/fastify.d.ts` + `plugins/websocketChats-update.ts`: add `FriendRequestNotification` (`friend-request`; requestId + `from {clerkId, username, profileImageUrl?}`) and `FriendRequestAcceptedNotification` (`friend-request-accepted`; requestId + `from {…}`) | High | Easy |
-| 3 | Broadcast on send + accept | `routes/user/friends.route.ts`: `POST /` → `broadcastToUser(targetClerkId, friend-request)`; `PUT …/accept` → `broadcastToUser(result.from, friend-request-accepted)` | High | Medium |
-| 4 | Smoke test + tsc | `scripts/smoke-requests.ts`: assert accept now returns the sender id. `tsc --noEmit` clean. (Throwaway CouchDB — `resetCouch()`!) | High | Medium |
+| 1 | ✅ `acceptFriendRequest` returns the sender | `db/requests.store.ts`: returns `{ success, from }` (the original sender's clerkId) so the route can notify them | High | Easy |
+| 2 | ✅ `ChatListBroadcast` event types | `types/fastify.d.ts`: added `FriendRequestNotification` (`friend-request`; requestId + `from {clerkId, username, profileImageUrl?}`) and `FriendRequestAcceptedNotification` (`friend-request-accepted`; requestId + `from {…}`) to the `ChatListBroadcast` union (shared `FriendUserRef`) | High | Easy |
+| 3 | ✅ Broadcast on send + accept | `routes/user/friends.route.ts`: `POST /` → `broadcastToUser(targetClerkId, friend-request)`; `PUT …/accept` → `broadcastToUser(result.from, friend-request-accepted)`; both use `toUserRef()` to build the `from` payload | High | Medium |
+| 4 | ✅ Smoke test + tsc | `scripts/smoke-requests.ts`: asserts accept returns the original sender. `tsc --noEmit` clean. All smoke checks pass (throwaway CouchDB — `resetCouch()`!) | High | Medium |
+
+### Remove-friend DM disable (completed as part of `flutter-app/tasks.md` Phase 15 task 2)
+- `db/requests.store.ts` `removeFriend`: locks the DM (`canSendMessages: "admins"` → read-only), posts a system message `"{remover} removed {other} as a friend"` (`event: "friend-removed"`, `contentType: "system"`, `bumpLastMessage`) *before* locking (createMessage enforces the send policy); `acceptFriendRequest` resets the DM policy to `"everyone"` so re-added friends can chat again.
+- `db/messages.store.ts` + `db/schema.ts`: `MessageEvent` extended with `"friend-removed"`.
+- `utils/broadcast.ts`: shared `broadcastSystemMessage` (room `message` frame with the real message id); `routes/chats/chatId.route.ts` reuses it.
+- `routes/user/friends.route.ts` `DELETE /:friendClerkId`: `friend-removed` ChatList event (clerkId + username) → removed user; live room frame + room-update (`canSendMessages: admins`) → both; chat-list `new-message` preview → each participant.
+- `plugins/websocket/types.ts`: `ChatMessageBroadcast.event` includes `"friend-removed"`; `types/fastify.d.ts` adds `FriendRemovedNotification`.
+- Smoke test: DM locked after removal, system message present, re-friend resets policy. `tsc --noEmit` clean.

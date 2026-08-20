@@ -30,6 +30,8 @@ import {
 } from "./schema.js";
 import { usersStore } from "./users.store.js";
 import { chatsStore } from "./chats.store.js";
+import { messagesStore } from "./messages.store.js";
+import type { MessageView } from "./messages.store.js";
 
 export type FriendRequestStatus = "pending" | "accepted" | "declined" | "cancelled";
 
@@ -289,8 +291,12 @@ export class RequestsStore {
     throw new Error(`Could not update friends for ${clerkId}: too many conflicts`);
   }
 
-  /** Accepts a pending request sent to [clerkId]; adds mutual friendship. */
-  async acceptFriendRequest(requestId: string, clerkId: string): Promise<{ success: boolean }> {
+  /** Accepts a pending request sent to [clerkId]; adds mutual friendship.
+   * Returns the original sender's clerkId so the route can notify them. */
+  async acceptFriendRequest(
+    requestId: string,
+    clerkId: string,
+  ): Promise<{ success: boolean; from: string }> {
     const found = await loadRequest(requestId);
     if (!found) throw new RequestError("not-found", "Request not found");
     if (found.doc.to !== clerkId) {
@@ -312,7 +318,11 @@ export class RequestsStore {
     );
     await this.addFriendToUser(found.doc.from, clerkId);
     await this.addFriendToUser(clerkId, found.doc.from);
-    return { success: true };
+    // Re-enable the DM chat (friend removal locks it to read-only) so
+    // re-added friends can chat again.
+    const dmChatId = await chatsStore.getOrCreateDMIds(found.doc.from, clerkId);
+    await chatsStore.updateChatSendPolicy(dmChatId, "everyone");
+    return { success: true, from: found.doc.from };
   }
 
   /** Declines a pending request sent to [clerkId]. */
@@ -351,11 +361,35 @@ export class RequestsStore {
     return { success: true };
   }
 
-  /** Removes a friendship in both directions. */
-  async removeFriend(clerkId: string, friendClerkId: string): Promise<{ success: boolean }> {
+  /** Removes a friendship in both directions, locks the DM chat (read-only,
+   * via `canSendMessages: "admins"`), and posts a system message in the DM so
+   * both sides understand why the chat went read-only. Returns the DM id +
+   * the system message so the route can broadcast them. */
+  async removeFriend(
+    clerkId: string,
+    friendClerkId: string,
+  ): Promise<{ success: boolean; dmChatId: string; systemMessage: MessageView | null }> {
+    const [me, other] = await Promise.all([
+      usersStore.getUserByClerkId(clerkId),
+      usersStore.getUserByClerkId(friendClerkId),
+    ]);
     await this.removeFriendFromUser(clerkId, friendClerkId);
     await this.removeFriendFromUser(friendClerkId, clerkId);
-    return { success: true };
+
+    const dmChatId = await chatsStore.getOrCreateDMIds(clerkId, friendClerkId);
+
+    // Post the system message BEFORE locking the DM — createMessage enforces
+    // the send policy, so a non-admin sender can't write once it's "admins".
+    const systemMessage = await messagesStore.createMessage({
+      clerkUserId: clerkId,
+      chatId: dmChatId,
+      content: `${me?.username ?? "Someone"} removed ${other?.username ?? "you"} as a friend`,
+      contentType: "system",
+      event: "friend-removed",
+    });
+
+    await chatsStore.updateChatSendPolicy(dmChatId, "admins");
+    return { success: true, dmChatId, systemMessage };
   }
 
   /** A user's friends, each with a ready-to-use DM chat id. */

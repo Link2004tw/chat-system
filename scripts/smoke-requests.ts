@@ -8,6 +8,7 @@ import "dotenv/config";
 import { requestsStore, RequestError } from "../db/requests.store.js";
 import { chatsStore } from "../db/chats.store.js";
 import { usersStore } from "../db/users.store.js";
+import { messagesStore } from "../db/messages.store.js";
 import { resetCouch } from "../db/couch-util.js";
 
 let failures = 0;
@@ -67,7 +68,11 @@ async function main() {
   );
 
   console.log("Accepting…");
-  await requestsStore.acceptFriendRequest("user_alice_user_bob", "user_bob");
+  const accepted = await requestsStore.acceptFriendRequest("user_alice_user_bob", "user_bob");
+  check(
+    "accept returns the original sender",
+    accepted.from === "user_alice",
+  );
   check(
     "mutual friendship",
     (await requestsStore.isFriend("user_alice", "user_bob")) &&
@@ -112,13 +117,35 @@ async function main() {
   await requestsStore.cancelFriendRequest("user_bob_user_carol", "user_bob");
 
   console.log("Remove friend…");
-  await requestsStore.removeFriend("user_alice", "user_bob");
+  const removed = await requestsStore.removeFriend("user_alice", "user_bob");
   check(
     "friendship removed both ways",
     !(await requestsStore.isFriend("user_alice", "user_bob")) &&
       !(await requestsStore.isFriend("user_bob", "user_alice")),
   );
   check("friend count back to zero", (await requestsStore.getFriendCount("user_alice")) === 0);
+
+  const dmChat = await chatsStore.getChatById(removed.dmChatId);
+  check(
+    "DM locked read-only after removal",
+    dmChat?.canSendMessages === "admins",
+  );
+  const dmHistory = await messagesStore.getMessages(removed.dmChatId, 50);
+  const removalRow = dmHistory.messages.find((m) => m.event === "friend-removed");
+  check(
+    "system message explains removal",
+    removalRow !== undefined && removalRow.contentType === "system",
+  );
+
+  console.log("Re-friend resets DM…");
+  await requestsStore.sendFriendRequest("user_bob", "user_alice");
+  const refriend = await requestsStore.acceptFriendRequest("user_alice_user_bob", "user_alice");
+  check("re-accept succeeds", refriend.success === true);
+  const dmAfterRefriend = await chatsStore.getChatById(removed.dmChatId);
+  check(
+    "DM sendable again after re-friend",
+    dmAfterRefriend?.canSendMessages === "everyone",
+  );
 
   console.log("Join requests…");
   const privateChat = await chatsStore.createGroupChat({

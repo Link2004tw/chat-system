@@ -30,6 +30,32 @@ export function broadcastToChat(chatId: string, payload: BroadcastMessage) {
 }
 
 /**
+ * Fans out a system message as a room `message` frame (centered system row on
+ * the client). Used by kick/leave/role-change and friend-removal routes so
+ * open rooms see the row live and the history replay shares its identity.
+ */
+export function broadcastSystemMessage(
+  app: FastifyInstance,
+  chatId: string,
+  systemMessage: MessageView,
+) {
+  app.broadcastToChat(chatId, {
+    type: "message",
+    messageId: systemMessage._id.toString(),
+    content: systemMessage.content,
+    author: {
+      _id: systemMessage.author?._id?.toString() ?? "",
+      username: systemMessage.author?.username ?? "",
+      profileImageUrl: systemMessage.author?.profileImageUrl,
+      userId: systemMessage.author?.userId ?? "unknown",
+    },
+    createdAt: new Date(systemMessage.createdAt).getTime(),
+    contentType: systemMessage.contentType,
+    ...(systemMessage.event ? { event: systemMessage.event } : {}),
+  } satisfies BroadcastMessage);
+}
+
+/**
  * Fans out a newly created message exactly like the WS text path:
  * 1. `message` frame to the room's open `/ws/chat` sockets,
  * 2. FCM push to the participants (no-op until Firebase is configured),

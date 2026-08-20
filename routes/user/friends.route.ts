@@ -3,6 +3,8 @@ import { getAuth } from "@clerk/fastify";
 import { requestsStore } from "../../db/requests.store.js";
 import { RequestError } from "../../db/requests.store.js";
 import { usersStore } from "../../db/users.store.js";
+import { chatsStore } from "../../db/chats.store.js";
+import { broadcastSystemMessage } from "../../utils/broadcast.js";
 
 type AuthenticatedRequest = FastifyRequest & {
   userId: string; // we'll get it from clerk in preHandler
@@ -32,6 +34,20 @@ function requestErrorHttp(
     }
   }
   return undefined;
+}
+
+/** The other party as the client's `ChatUser` ref for friend event payloads. */
+async function toUserRef(clerkId: string): Promise<{
+  clerkId: string;
+  username: string;
+  profileImageUrl?: string;
+}> {
+  const u = await usersStore.getUserByClerkId(clerkId);
+  return {
+    clerkId,
+    username: u?.username ?? "Unknown",
+    ...(u?.profileImageUrl ? { profileImageUrl: u.profileImageUrl } : {}),
+  };
 }
 
 export default async function friendRoutes(app: FastifyInstance) {
@@ -118,6 +134,12 @@ export default async function friendRoutes(app: FastifyInstance) {
 
       try {
         const result = await requestsStore.sendFriendRequest(req.userId!, targetClerkId, message);
+        // Live-notify the recipient so their requests list updates.
+        app.broadcastToUser(targetClerkId, {
+          type: "friend-request",
+          requestId: result.requestId,
+          from: await toUserRef(req.userId!),
+        });
         return reply.status(201).send(result);
       } catch (err) {
         const mapped = requestErrorHttp(err, reply);
@@ -154,7 +176,13 @@ export default async function friendRoutes(app: FastifyInstance) {
       const { requestId } = req.params;
 
       try {
-        await requestsStore.acceptFriendRequest(requestId, req.userId!);
+        const result = await requestsStore.acceptFriendRequest(requestId, req.userId!);
+        // Live-notify the original sender that their request was accepted.
+        app.broadcastToUser(result.from, {
+          type: "friend-request-accepted",
+          requestId,
+          from: await toUserRef(req.userId!),
+        });
         return { success: true, message: "Friend request accepted" };
       } catch (err) {
         const mapped = requestErrorHttp(err, reply);
@@ -214,7 +242,56 @@ export default async function friendRoutes(app: FastifyInstance) {
     async (req: FastifyRequest<{ Params: { friendClerkId: string } }>, reply) => {
       const { friendClerkId } = req.params;
       try {
-        await requestsStore.removeFriend(req.userId!, friendClerkId);
+        const result = await requestsStore.removeFriend(req.userId!, friendClerkId);
+
+        // Live-update the removed user's friends list.
+        app.broadcastToUser(friendClerkId, {
+          type: "friend-removed",
+          clerkId: req.userId!,
+          username: result.systemMessage?.author?.username ?? "",
+        });
+
+        // Lock the DM for both users (read-only) so open rooms react live.
+        const roomUpdate = {
+          type: "room-update" as const,
+          chatId: result.dmChatId,
+          updates: { canSendMessages: "admins" as const },
+        };
+        app.broadcastToUser(req.userId!, roomUpdate);
+        app.broadcastToUser(friendClerkId, roomUpdate);
+
+        // Post + broadcast the system row so both sides understand why the
+        // chat went read-only; bumpLastMessage already updated the chat doc,
+        // so also push the new chat-list preview to both.
+        if (result.systemMessage) {
+          broadcastSystemMessage(app, result.dmChatId, result.systemMessage);
+          const chat = await chatsStore.getChatById(result.dmChatId);
+          if (chat) {
+            for (const participant of chat.participants) {
+              const [unreadCount, mentionedCount] = await Promise.all([
+                chatsStore.getUnreadCountForUser(result.dmChatId, participant.user.userId),
+                chatsStore.getUnreadMentionedCountForUser(result.dmChatId, participant.user.userId),
+              ]);
+              app.broadcastToUser(participant.user.userId, {
+                type: "new-message",
+                chatId: result.dmChatId,
+                lastMessage: {
+                  content: result.systemMessage.content,
+                  contentType: "system",
+                  mediaUrl: null,
+                  author: {
+                    _id: result.systemMessage.author?._id ?? "",
+                    username: result.systemMessage.author?.username ?? "",
+                  },
+                  createdAt: new Date(result.systemMessage.createdAt).getTime(),
+                },
+                unreadCount,
+                mentionedCount,
+              });
+            }
+          }
+        }
+
         return { success: true, message: "Friend removed successfully" };
       } catch (err) {
         req.log.error(err);

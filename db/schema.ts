@@ -58,7 +58,7 @@ const ChatAccess = z.enum(["direct", "private", "public", "protected"]);
 const ChatSendPolicy = z.enum(["everyone", "admins"]);
 const MemberRole = z.enum(["owner", "admin", "member", "guest"]);
 const MessageContentType = z.enum(["text", "image", "file", "video", "audio", "system"]);
-const MessageEvent = z.enum(["join", "leave", "kick", "invite", "room-update"]);
+const MessageEvent = z.enum(["join", "leave", "kick", "invite", "room-update", "friend-removed"]);
 const FriendRequestStatus = z.enum(["pending", "accepted", "declined", "cancelled"]);
 const JoinRequestStatus = z.enum(["pending", "approved", "rejected"]);
 

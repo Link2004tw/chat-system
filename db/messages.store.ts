@@ -27,7 +27,13 @@ import { decryptMessage, encryptMessage } from "../utils/encryptHelper.js";
 import { deleteFromCloudinary } from "../services/cloudinary.service.js";
 
 export type MessageContentType = "text" | "image" | "file" | "video" | "audio" | "system";
-export type MessageEvent = "join" | "leave" | "kick" | "invite" | "room-update";
+export type MessageEvent =
+  | "join"
+  | "leave"
+  | "kick"
+  | "invite"
+  | "room-update"
+  | "friend-removed";
 
 /** A message as returned to clients (mirrors the populated Mongo JSON). */
 export interface MessageView {

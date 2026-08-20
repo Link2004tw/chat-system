@@ -18,7 +18,10 @@ export type ChatListBroadcast =
   | JoinRequest
   | JoinRequestUpdated
   | SystemMessagePayload
-  | RoomUpdate;
+  | RoomUpdate
+  | FriendRequestNotification
+  | FriendRequestAcceptedNotification
+  | FriendRemovedNotification;
 
 interface NewMessageNotification {
   type: "new-message";
@@ -126,6 +129,38 @@ interface SystemMessagePayload {
   content: string;
   contentType: string;
   createdAt: number; // timestamp (ms)
+}
+
+/** Friend removal — pushed to the REMOVED user so their friends list
+ * refreshes (the remover updates locally). */
+interface FriendRemovedNotification {
+  type: "friend-removed";
+  clerkId: string; // the user who removed them (the other party)
+  username?: string; // the remover's username, for the notice
+}
+
+/** The other party in a friend request event, in the client's `ChatUser`
+ * shape (`clerkId`, not the backend's `userId`). */
+interface FriendUserRef {
+  clerkId: string;
+  username: string;
+  profileImageUrl?: string;
+}
+
+/** Friend request sent — pushed to the RECIPIENT so they can refresh the
+ * requests list and see who asked. */
+interface FriendRequestNotification {
+  type: "friend-request";
+  requestId: string;
+  from: FriendUserRef; // the sender
+}
+
+/** Request accepted — pushed to the ORIGINAL SENDER so they can refresh the
+ * friends list and see who accepted. */
+interface FriendRequestAcceptedNotification {
+  type: "friend-request-accepted";
+  requestId: string;
+  from: FriendUserRef; // the acceptor
 }
 
 declare module "fastify" {

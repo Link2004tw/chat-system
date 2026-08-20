@@ -6,9 +6,9 @@ import { chatsStore } from "../../db/chats.store.js";
 import { messagesStore } from "../../db/messages.store.js";
 import messagesRoutes from "../messages/messages.route.js";
 import { requestsStore } from "../../db/requests.store.js";
-import type { BroadcastMessage } from "../../plugins/websocket.js";
 import { normalizeRoomName } from "../../utils/roomName.js";
 import { isValidImageUrl } from "../../utils/image-url.js";
+import { broadcastSystemMessage } from "../../utils/broadcast.js";
 
 interface UpdateNameBody {
   name: string;
@@ -86,22 +86,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
   // history-replay of the same row then share an identity, so the client
   // dedupes them (a separate live `room-update`/`kick` event plus a later
   // history replay produced two "… updated the room" rows).
-  const broadcastSystemMessage = (app: FastifyInstance, chatId: string, systemMessage: any) => {
-    app.broadcastToChat(chatId, {
-      type: "message",
-      messageId: systemMessage._id.toString(),
-      content: systemMessage.content,
-      author: {
-        _id: systemMessage.author?._id?.toString() ?? "",
-        username: systemMessage.author?.username ?? "",
-        profileImageUrl: systemMessage.author?.profileImageUrl,
-        userId: systemMessage.author?.userId ?? "unknown",
-      },
-      createdAt: new Date(systemMessage.createdAt).getTime(),
-      contentType: systemMessage.contentType,
-      event: systemMessage.event,
-    } satisfies BroadcastMessage);
-  };
+  // (Helper moved to utils/broadcast.ts — see broadcastSystemMessage.)
 
   app.put<{ Params: { chatId: string }; Body: UpdateNameBody }>("/name", async (request, reply) => {
     const { currentUser, chatId } = await validateChatAndAdmin(request);
