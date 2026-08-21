@@ -24,6 +24,7 @@ export class ChatService {
     participantIds: string[] = [],
     access: "public" | "private" | "protected" = "public",
     canSendMessages: "everyone" | "admins" = "everyone",
+    description = "",
   ) {
     return chatsStore.createGroupChat({
       creatorId: id,
@@ -31,6 +32,7 @@ export class ChatService {
       memberIds: participantIds,
       access,
       canSendMessages,
+      description: description.trim(),
     });
   }
 
@@ -177,6 +179,10 @@ export class ChatService {
 
   async setChatPicture(chatId: string, pictureUrl: string) {
     return chatsStore.updateChatPicture(chatId, pictureUrl);
+  }
+
+  async setChatDescription(chatId: string, description: string) {
+    return chatsStore.updateChatDescription(chatId, description);
   }
 
   async destroyChat(chatId: string) {

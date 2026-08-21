@@ -425,6 +425,60 @@ async function main() {
     JSON.stringify([mediaForward.contentType, mediaForward.content, mediaForward.caption]),
   );
 
+  // --- Same-chat forwarding ---
+  // Forwarding your own message into the same chat should produce a new
+  // message WITHOUT a forwardedFrom tag (recent change).
+  const ownMsg = await messagesStore.createMessage({
+    chatId: dm._id,
+    clerkUserId: "user_alice",
+    content: "own message",
+  });
+  const sameChatFwd = await messagesStore.forwardMessage({
+    messageId: ownMsg._id,
+    sourceChatId: dm._id,
+    targetChatId: dm._id,
+    clerkUserId: "user_alice",
+  });
+  check(
+    "forwarding own message to same chat creates a new message",
+    sameChatFwd._id !== ownMsg._id &&
+      sameChatFwd.chat === dm._id &&
+      sameChatFwd.content === "own message" &&
+      sameChatFwd.author.userId === "user_alice",
+    JSON.stringify([sameChatFwd._id, sameChatFwd.chat, sameChatFwd.content]),
+  );
+  check(
+    "forwarding own message has no forwardedFrom tag",
+    sameChatFwd.forwardedFrom === null,
+    JSON.stringify(sameChatFwd.forwardedFrom),
+  );
+
+  // Forwarding someone else's message into the same chat should keep the
+  // forwardedFrom tag (existing behaviour).
+  const otherMsg = await messagesStore.createMessage({
+    chatId: dm._id,
+    clerkUserId: "user_bob",
+    content: "bob's message",
+  });
+  const sameChatFwdOther = await messagesStore.forwardMessage({
+    messageId: otherMsg._id,
+    sourceChatId: dm._id,
+    targetChatId: dm._id,
+    clerkUserId: "user_alice",
+  });
+  check(
+    "forwarding other's message to same chat keeps forwardedFrom",
+    sameChatFwdOther.forwardedFrom?.messageId === otherMsg._id &&
+      sameChatFwdOther.forwardedFrom?.authorId === "user_bob",
+    JSON.stringify(sameChatFwdOther.forwardedFrom),
+  );
+  check(
+    "same-chat forwarded message appears in chat history",
+    (await messagesStore.getMessages(dm._id, 50)).messages.some(
+      (m) => m._id === sameChatFwd._id,
+    ),
+  );
+
   const privateSource = await chatsStore.createGroupChat({
     creatorId: "user_alice",
     name: "Private Source",

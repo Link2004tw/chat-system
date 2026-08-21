@@ -119,6 +119,9 @@ async function main() {
   );
   const saved2 = await dictionaryStore.saveDictionary(chat._id, "user_bob", payload(2, "newblob"));
   check("member can save newer version", saved2.version === 2);
+  await expectError("stale-version conflict is a DictionaryVersionConflictError", () =>
+    dictionaryStore.saveDictionary(chat._id, "user_alice", payload(2)),
+  );
   await expectError("non-member cannot save", () =>
     dictionaryStore.saveDictionary(chat._id, "user_carol", payload(3)),
   );

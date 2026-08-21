@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
-import { dictionaryStore } from "../../db/dictionary.store.js";
+import { DictionaryVersionConflictError, dictionaryStore } from "../../db/dictionary.store.js";
 import { usersStore } from "../../db/users.store.js";
 import { chatsStore } from "../../db/chats.store.js";
 import { messagesStore } from "../../db/messages.store.js";
@@ -93,9 +93,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
 
     const name = normalizeRoomName(request.body?.name);
     if (name === null) {
-      throw app.httpErrors.badRequest(
-        "Room name must be 1–50 characters (no newlines)",
-      );
+      throw app.httpErrors.badRequest("Room name must be 1–50 characters (no newlines)");
     }
 
     const updatedChat = await app.chatService.setChatName(chatId, name);
@@ -115,11 +113,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
         throw app.httpErrors.badRequest("Cannot set direct access");
       }
 
-      const updatedChat = await app.chatService.setChatAccess(
-        chatId,
-        access,
-        inviteCode,
-      );
+      const updatedChat = await app.chatService.setChatAccess(chatId, access, inviteCode);
 
       await broadcastRoomUpdate(app, chatId, { access, inviteCode: inviteCode || "" }, currentUser);
 
@@ -133,10 +127,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       const { currentUser, chatId } = await validateChatAndAdmin(request);
       const { canSendMessages } = request.body;
 
-      const updatedChat = await app.chatService.setChatSendPolicy(
-        chatId,
-        canSendMessages,
-      );
+      const updatedChat = await app.chatService.setChatSendPolicy(chatId, canSendMessages);
 
       await broadcastRoomUpdate(app, chatId, { canSendMessages }, currentUser);
 
@@ -165,6 +156,24 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       const updatedChat = await app.chatService.setChatPicture(chatId, pictureUrl);
 
       await broadcastRoomUpdate(app, chatId, { pictureUrl }, currentUser);
+
+      return reply.send({ success: true, chat: updatedChat });
+    },
+  );
+
+  app.put<{ Params: { chatId: string }; Body: { description?: string } }>(
+    "/description",
+    async (request, reply) => {
+      const { currentUser, chatId } = await validateChatAndAdmin(request);
+      const description =
+        typeof request.body?.description === "string" ? request.body.description.trim() : "";
+      if (description.length > 300) {
+        return reply.code(400).send({ error: "description must be at most 300 characters" });
+      }
+
+      const updatedChat = await app.chatService.setChatDescription(chatId, description);
+
+      await broadcastRoomUpdate(app, chatId, { description }, currentUser);
 
       return reply.send({ success: true, chat: updatedChat });
     },
@@ -297,6 +306,13 @@ export default async function chatIdRoutes(app: FastifyInstance) {
 
       if (exists) {
         return reply.code(400).send({ message: "User already in chat" });
+      }
+
+      // Phase 16: only friends can be added to rooms — enforced server-side
+      // so no client can invite a stranger (invite links/public join are
+      // self-join mechanisms and stay out of this rule).
+      if (!currentUser.friends.includes(userToInvite.userId)) {
+        return reply.code(403).send({ message: "Only friends can be invited to rooms" });
       }
       await app.chatService.joinChat(chatId, userToInvite.userId);
 
@@ -704,7 +720,16 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       const clerkUserId = await getCurrentUserId(request);
       const { chatId } = request.params;
       const payload = request.body?.dictionary;
-      const result = await dictionaryStore.saveDictionary(chatId, clerkUserId, payload);
+      let result: { version: number };
+      try {
+        result = await dictionaryStore.saveDictionary(chatId, clerkUserId, payload);
+      } catch (err) {
+        if (err instanceof DictionaryVersionConflictError) {
+          // A concurrent save won — the client should re-fetch, merge and retry.
+          return reply.code(409).send({ error: err.message });
+        }
+        throw err;
+      }
 
       // Content-free ping so open chat clients re-fetch the dictionary.
       app.broadcastToChat(chatId, {

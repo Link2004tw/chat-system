@@ -100,6 +100,35 @@ async function main() {
     JSON.stringify(dmSummary),
   );
 
+  console.log("Room description…");
+  check(
+    "group starts with no description",
+    (await chatsStore.getChatById(group._id))?.description === "",
+  );
+  const described = await chatsStore.createGroupChat({
+    creatorId: "user_alice",
+    name: "Book Club",
+    memberIds: ["user_bob"],
+    access: "private",
+    description: "  We read one book a month  ",
+  });
+  check("description trimmed on create", described.description === "We read one book a month");
+  const updatedDescription = await chatsStore.updateChatDescription(group._id, "Now with snacks");
+  check(
+    "description set on the chat view",
+    updatedDescription.description === "Now with snacks",
+    JSON.stringify(updatedDescription.description),
+  );
+  const summaryWithDescription = await chatsStore.getChatSummaries("user_alice");
+  const describedSummary = (summaryWithDescription as any[]).find((s) => s._id === group._id);
+  check(
+    "summary exposes the room description",
+    describedSummary?.description === "Now with snacks",
+    JSON.stringify(describedSummary),
+  );
+  const clearedDescription = await chatsStore.updateChatDescription(group._id, "");
+  check("empty description clears it", clearedDescription.description === "");
+
   console.log("Chat list…");
   const aliceChats = await chatsStore.getUserChats("user_alice");
   check(

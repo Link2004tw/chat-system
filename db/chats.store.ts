@@ -46,6 +46,7 @@ export interface ChatParticipantView {
 export interface ChatView {
   _id: string;
   name: string;
+  description: string;
   access: ChatAccess;
   createdBy: string;
   inviteCode: string | null;
@@ -132,6 +133,7 @@ export class ChatsStore {
     const view: ChatView = {
       _id: chatId,
       name: doc.name,
+      description: doc.description ?? "",
       access: doc.access,
       createdBy: doc.createdBy,
       inviteCode: doc.inviteCode ?? null,
@@ -181,12 +183,14 @@ export class ChatsStore {
   async createGroupChat({
     creatorId,
     name,
+    description = "",
     memberIds,
     access = "public",
     canSendMessages = "everyone",
   }: {
     creatorId: string;
     name: string;
+    description?: string;
     memberIds: string[];
     access?: Exclude<ChatAccess, "direct">;
     canSendMessages?: ChatSendPolicy;
@@ -198,6 +202,7 @@ export class ChatsStore {
     await chats().insert(
       {
         name,
+        description: description.trim(),
         access,
         createdBy: creatorId,
         inviteCode: null,
@@ -657,6 +662,7 @@ export class ChatsStore {
         out.push({
           ...base,
           pictureUrl: chat.pictureUrl || null,
+          description: chat.description || "",
           participantCount: chat.participants.length,
           previewMembers: chat.participants.slice(0, 3).map((p) => p.user.username || "User"),
         });
@@ -870,6 +876,14 @@ export class ChatsStore {
     });
   }
 
+  /** Sets the room description (admin only; empty string clears it). */
+  async updateChatDescription(chatId: string, description: string): Promise<ChatView> {
+    return this.patchChat(chatId, {
+      description,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
   /** Deletes a chat (empty-room cleanup on leave). */
   async deleteChat(chatId: string): Promise<void> {
     // Best-effort: remove this chat's media assets from Cloudinary before the
@@ -881,10 +895,12 @@ export class ChatsStore {
         selector: { chatId, cloudinaryPublicId: { $exists: true } },
         fields: ["_id", "cloudinaryPublicId", "contentType"],
       });
-      const assets = (media.docs as unknown as Array<{
-        cloudinaryPublicId?: string;
-        contentType?: string;
-      }>)
+      const assets = (
+        media.docs as unknown as Array<{
+          cloudinaryPublicId?: string;
+          contentType?: string;
+        }>
+      )
         .map((d) => ({
           publicId: d.cloudinaryPublicId as string,
           contentType: d.contentType as string,

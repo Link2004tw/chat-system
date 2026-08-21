@@ -12,6 +12,7 @@ interface CreateChatBody {
   participantIds?: string[]; // Optional additional members (Clerk IDs)
   access?: "public" | "private" | "protected";
   canSendMessages?: "everyone" | "admins";
+  description?: string;
 }
 
 export default async function chatRoutes(app: FastifyInstance) {
@@ -32,7 +33,7 @@ export default async function chatRoutes(app: FastifyInstance) {
   // POST /api/chats - Create a new group chat
   app.post<{ Body: CreateChatBody }>("/", async (request, reply) => {
     const clerkUserId = await getCurrentUserId(request);
-    const { participantIds = [], access, canSendMessages } = request.body;
+    const { participantIds = [], access, canSendMessages, description } = request.body;
 
     if (access && !["public", "private", "protected"].includes(access)) {
       throw app.httpErrors.badRequest("Invalid access type");
@@ -40,10 +41,14 @@ export default async function chatRoutes(app: FastifyInstance) {
 
     const roomName = normalizeRoomName(request.body?.name);
     if (roomName === null) {
-      throw app.httpErrors.badRequest(
-        "Room name must be 1–50 characters (no newlines)",
-      );
+      throw app.httpErrors.badRequest("Room name must be 1–50 characters (no newlines)");
     }
+
+    const roomDescription = typeof description === "string" ? description.trim() : "";
+    if (roomDescription.length > 300) {
+      throw app.httpErrors.badRequest("Room description must be at most 300 characters");
+    }
+
     console.log("Creating chat with name:", clerkUserId);
     const me = await getOrCreateUserById(clerkUserId);
     console.log("Current user:", me);
@@ -53,6 +58,7 @@ export default async function chatRoutes(app: FastifyInstance) {
       participantIds,
       access || "public",
       canSendMessages || "everyone",
+      roomDescription,
     );
 
     return reply.status(201).send(chat);

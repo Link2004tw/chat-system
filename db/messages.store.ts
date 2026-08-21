@@ -505,12 +505,16 @@ export class MessagesStore {
             fileName: doc.fileName,
             caption,
           };
-    input.forwardedFrom = {
-      chatId: doc.chatId,
-      messageId: doc._id,
-      authorId: doc.authorId,
-      username: sourceAuthor?.username ?? "",
-    };
+    // Only tag forwardedFrom when forwarding someone else's message.
+    // Forwarding your own message should look like a regular send.
+    if (doc.authorId !== clerkUserId) {
+      input.forwardedFrom = {
+        chatId: doc.chatId,
+        messageId: doc._id,
+        authorId: doc.authorId,
+        username: sourceAuthor?.username ?? "",
+      };
+    }
     return this.createMessage(input);
   }
 

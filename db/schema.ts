@@ -130,6 +130,7 @@ export const ChatDocSchema = z
   .object({
     _id: z.string(),
     name: z.string(),
+    description: z.string().default(""),
     access: ChatAccess,
     createdBy: z.string(),
     inviteCode: z.string().nullable(),

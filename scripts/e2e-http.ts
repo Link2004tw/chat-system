@@ -409,6 +409,21 @@ async function main() {
   const dictGet = await api("GET", `/api/chats/${groupId}/dictionary`, alice);
   check("read dictionary version 1", dictGet.data?.dictionary?.version === 1, dictGet.data);
 
+  const stalePut = await api("PUT", `/api/chats/${groupId}/dictionary`, bob, {
+    dictionary: {
+      ciphertext: "base64-cipher-stale",
+      iv: "iv",
+      authTag: "tag",
+      version: 1,
+      wraps: [],
+    },
+  });
+  check(
+    "stale-version save returns 409",
+    stalePut.status === 409 && stalePut.data?.error?.includes("must be newer"),
+    stalePut,
+  );
+
   // ── 7. Unread / mark-read via WS-adjacent REST paths ─────────────────
   console.log("\n[7] media + leave");
   await refreshTokens();

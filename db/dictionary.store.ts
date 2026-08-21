@@ -26,6 +26,18 @@ const MAX_DICTIONARY_BLOB = 64 * 1024; // ciphertext blob (base64)
 const MAX_WRAP_BLOB = 1024; // single wrapped key (base64)
 const MAX_WRAPS = 100; // members per chat
 
+/**
+ * Thrown when a dictionary save races another save and its version is no
+ * longer the newest. Mapped to HTTP 409 in the route so clients can recover
+ * (merge + retry) instead of treating it as a server error.
+ */
+export class DictionaryVersionConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DictionaryVersionConflictError";
+  }
+}
+
 export interface DictionaryContext {
   dictionary: {
     ciphertext: string;
@@ -181,7 +193,9 @@ export class DictionaryStore {
       const r = parseDoc(ChatDocSchema, chatDoc, CHATS, chatId);
       const storedVersion = r.dictionary?.version ?? 0;
       if (payload.version <= storedVersion) {
-        throw new Error("dictionary.version must be newer than the stored one");
+        throw new DictionaryVersionConflictError(
+          "dictionary.version must be newer than the stored one",
+        );
       }
       try {
         await chats().insert(
@@ -201,7 +215,9 @@ export class DictionaryStore {
         // Concurrent save won — re-read and re-check the version.
       }
     }
-    throw new Error(`Could not save dictionary for chat ${chatId}: too many conflicts`);
+    throw new DictionaryVersionConflictError(
+      `Could not save dictionary for chat ${chatId}: too many conflicts`,
+    );
   }
 }
 
