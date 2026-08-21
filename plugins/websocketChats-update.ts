@@ -7,7 +7,12 @@ import { chatsStore } from "../db/chats.store.js";
 import { FrameRateLimiter, tryAcquireSocket, releaseSocket } from "./websocket/rate-limit.js";
 
 export type ChatListBroadcast =
-  NewMessageNotification | UnreadCountUpdate | ChatUpdated | ChatDeleted | SystemMessagePayload;
+  | NewMessageNotification
+  | UnreadCountUpdate
+  | ChatUpdated
+  | ChatDeleted
+  | SystemMessagePayload
+  | DictionaryUpdateNotification;
 
 interface NewMessageNotification {
   type: "new-message";
@@ -48,6 +53,12 @@ interface SystemMessagePayload {
   content: string;
   contentType: string;
   createdAt: number; // timestamp (ms)
+}
+
+interface DictionaryUpdateNotification {
+  type: "dictionary-update";
+  chatId: string;
+  version: number;
 }
 
 const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {

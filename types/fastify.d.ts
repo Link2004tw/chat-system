@@ -21,7 +21,8 @@ export type ChatListBroadcast =
   | RoomUpdate
   | FriendRequestNotification
   | FriendRequestAcceptedNotification
-  | FriendRemovedNotification;
+  | FriendRemovedNotification
+  | DictionaryUpdateNotification;
 
 interface NewMessageNotification {
   type: "new-message";
@@ -161,6 +162,13 @@ interface FriendRequestAcceptedNotification {
   type: "friend-request-accepted";
   requestId: string;
   from: FriendUserRef; // the acceptor
+}
+
+/** Dictionary updated — pushed to chat members so they re-fetch silently. */
+interface DictionaryUpdateNotification {
+  type: "dictionary-update";
+  chatId: string;
+  version: number;
 }
 
 declare module "fastify" {

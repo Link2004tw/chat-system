@@ -738,6 +738,22 @@ export default async function chatIdRoutes(app: FastifyInstance) {
         version: result.version,
       });
 
+      // Also notify members via their chat-list sockets so clients not
+      // currently in the room can invalidate the dictionary provider.
+      const chat = await chatsStore.getChatById(chatId);
+      if (chat) {
+        for (const participant of chat.participants) {
+          const userId = participant.user.userId.toString();
+          if (userId !== clerkUserId) {
+            app.broadcastToUser(userId, {
+              type: "dictionary-update",
+              chatId,
+              version: result.version,
+            });
+          }
+        }
+      }
+
       return reply.send(result);
     },
   );
