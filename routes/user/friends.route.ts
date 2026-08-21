@@ -113,6 +113,22 @@ export default async function friendRoutes(app: FastifyInstance) {
     }
   });
 
+  // ── Lazy DM resolution ──────────────────────────────────────────────
+  app.get("/:clerkId/dm", { preHandler: requireAuthAndAttachUser }, async (req, reply) => {
+    try {
+      const userId = (req as AuthenticatedRequest).userId;
+      const targetClerkId = (req.params as { clerkId: string }).clerkId;
+      const dmChatId = await requestsStore.getFriendDm(userId, targetClerkId);
+      if (!dmChatId) {
+        return reply.code(404).send({ error: "Not friends with this user" });
+      }
+      return { dmChatId };
+    } catch (err) {
+      req.log.error(err);
+      return reply.code(500).send({ error: "Failed to resolve DM" });
+    }
+  });
+
   // ────────────────────────────────────────────────
   // 2. POST /friends → Send friend request
   // Body: { targetClerkId: string, message?: string }

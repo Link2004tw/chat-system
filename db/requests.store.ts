@@ -392,12 +392,27 @@ export class RequestsStore {
     return { success: true, dmChatId, systemMessage };
   }
 
-  /** A user's friends, each with a ready-to-use DM chat id. */
-  async getFriends(clerkId: string): Promise<(RequestUserView & { dmChatId: string })[]> {
+  /** A user's friends — fast path using bulk cached user profiles. */
+  async getFriends(clerkId: string): Promise<(RequestUserView & { dmChatId: string | null })[]> {
     const ids = await friendsList(clerkId);
-    const views = await Promise.all(ids.map((id) => userView(id)));
-    const dmChatIds = await chatsStore.getOrCreateDMs(clerkId, ids);
-    return views.map((v, i) => ({ ...v, dmChatId: dmChatIds[i]! }));
+    if (ids.length === 0) return [];
+    const profiles = await usersStore.getUserPublicProfiles(ids);
+    return Promise.all(
+      profiles.map(async (p) => ({
+        _id: p.userId,
+        userId: p.userId,
+        username: p.username,
+        profileImageUrl: p.profileImageUrl,
+        dmChatId: await chatsStore.getOrCreateDMIds(clerkId, p.userId),
+      })),
+    );
+  }
+
+  /** Resolve the DM chat id for a single friend (created on demand). */
+  async getFriendDm(clerkId: string, friendClerkId: string): Promise<string | null> {
+    const ids = await friendsList(clerkId);
+    if (!ids.includes(friendClerkId)) return null;
+    return chatsStore.getOrCreateDMIds(clerkId, friendClerkId);
   }
 
   async getFriendCount(clerkId: string): Promise<number> {

@@ -505,9 +505,10 @@ export class MessagesStore {
             fileName: doc.fileName,
             caption,
           };
-    // Only tag forwardedFrom when forwarding someone else's message.
-    // Forwarding your own message should look like a regular send.
-    if (doc.authorId !== clerkUserId) {
+    // Tag forwardedFrom for cross-chat forwards and forwards of other
+    // people's messages. Only skip when forwarding your own message
+    // within the same chat (looks like a regular send).
+    if (doc.authorId !== clerkUserId || doc.chatId !== targetChatId) {
       input.forwardedFrom = {
         chatId: doc.chatId,
         messageId: doc._id,
