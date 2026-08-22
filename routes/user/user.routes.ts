@@ -46,7 +46,7 @@ export default async function userRoutes(app: FastifyInstance) {
         // Search by username prefix (case-insensitive; CouchDB has no
         // substring search — the documented downgrade vs Mongo's regex).
         const found = await usersStore.searchUsers(searchTerm, Number(limit) || 5);
-        let me = await getOrCreateMe((request as any).userId);
+        const me = await getOrCreateMe((request as any).userId);
 
         const users: any[] = [];
         for (const user of found) {

@@ -62,7 +62,7 @@ async function api(
   if (body !== undefined) init.body = JSON.stringify(body);
   const res = await fetch(`${BASE}${path}`, init);
   const text = await res.text();
-  let data: any = null;
+  let data: any;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {

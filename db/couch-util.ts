@@ -26,7 +26,7 @@ function assertLocalResetTarget(): void {
   try {
     hostname = new URL(url).hostname;
   } catch {
-    hostname = "";
+    // Unparseable COUCHDB_URL — keep the "" sentinel below.
   }
   if (hostname && !LOCAL_HOSTS.has(hostname)) {
     throw new Error(
