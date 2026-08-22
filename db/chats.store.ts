@@ -379,11 +379,49 @@ export class ChatsStore {
     if (reason) return reason;
     if (chat.access === "direct") {
       const other = chat.participants.find((p) => p.user.userId !== clerkId);
-      if (other && !(await usersStore.isFriend(clerkId, other.user.userId))) {
-        return "You must be friends to send messages in this chat";
+      if (other) {
+        if (!(await usersStore.isFriend(clerkId, other.user.userId))) {
+          return "You must be friends to send messages in this chat";
+        }
+        // Blocks silence existing DMs too — either direction counts.
+        if (
+          (await usersStore.isBlocked(clerkId, other.user.userId)) ||
+          (await usersStore.isBlocked(other.user.userId, clerkId))
+        ) {
+          return "You can't send messages in this chat";
+        }
       }
     }
     return null;
+  }
+
+  /** The existing DM between two users, or null (never creates one). */
+  async findDM(userA: string, userB: string): Promise<ChatView | null> {
+    return this.getChatById(dmKeyFor(userA, userB));
+  }
+
+  /**
+   * Self-healing lock for legacy direct chats: DMs that predate the
+   * unfriend-lock (or escaped it via a partial removeFriend failure, or were
+   * silenced by neither friend- nor block-locks) still carry
+   * `canSendMessages: "everyone"`, which makes clients render an enabled
+   * input even though the runtime gate denies sends. Called when a member
+   * reads the chat: if the pair is not currently connected — friends both
+   * ways and no block either way — the policy flips to `"admins"`
+   * permanently. Returns true when it just locked (caller broadcasts).
+   */
+  async ensureDirectChatSendPolicy(chat: ChatView): Promise<boolean> {
+    if (chat.access !== "direct" || chat.canSendMessages !== "everyone") return false;
+    const [a, b] = chat.participants.map((p) => p.user.userId);
+    if (!a || !b || a === b) return false;
+    const connected =
+      (await usersStore.isFriend(a, b)) &&
+      (await usersStore.isFriend(b, a)) &&
+      !(await usersStore.isBlocked(a, b)) &&
+      !(await usersStore.isBlocked(b, a));
+    if (connected) return false;
+    await this.updateChatSendPolicy(chat._id, "admins");
+    return true;
   }
 
   /**

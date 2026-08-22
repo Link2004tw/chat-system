@@ -473,7 +473,10 @@ export class MessagesStore {
     if (!chatsStore.isUserInChat(targetChat, author.userId)) {
       throw new Error("You are not a member of the target chat");
     }
-    const denied = chatsStore.sendMessageDeniedReason(targetChat, author.userId);
+    // Live gate (not the static policy check): for direct targets this also
+    // requires the pair to still be friends and unblocked, so a legacy
+    // unlocked DM can't become an ex-friend/block-evasion write path.
+    const denied = await chatsStore.sendMessageDeniedReasonLive(targetChatId, author.userId);
     if (denied) throw new Error(denied);
 
     const doc = await messageDocById(messageId);

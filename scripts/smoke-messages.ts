@@ -9,6 +9,7 @@ import "dotenv/config";
 import { messagesStore } from "../db/messages.store.js";
 import { chatsStore } from "../db/chats.store.js";
 import { usersStore } from "../db/users.store.js";
+import { requestsStore } from "../db/requests.store.js";
 import { resetCouch } from "../db/couch-util.js";
 import { parseMentions } from "../services/mentions.js";
 
@@ -370,6 +371,10 @@ async function main() {
   );
 
   console.log("Forwards…");
+  // The live forward gate requires the pair to be friends when the target
+  // is a direct chat — mirror real DM conditions.
+  await requestsStore.addFriendToUser("user_alice", "user_bob");
+  await requestsStore.addFriendToUser("user_bob", "user_alice");
   const fwd = await messagesStore.createMessage({
     chatId: dm._id,
     clerkUserId: "user_alice",
@@ -522,6 +527,10 @@ async function main() {
     sendPolicyBlocked = true;
   }
   check("forward respects the target chat's send policy", sendPolicyBlocked);
+
+  // Restore the non-friend baseline for other smoke scripts.
+  await requestsStore.removeFriendFromUser("user_alice", "user_bob");
+  await requestsStore.removeFriendFromUser("user_bob", "user_alice");
 
   console.log(failures === 0 ? "\nAll smoke checks passed ✓" : `\n${failures} check(s) failed ✗`);
   process.exit(failures === 0 ? 0 : 1);

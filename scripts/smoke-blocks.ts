@@ -11,6 +11,7 @@
 import "dotenv/config";
 import { usersStore } from "../db/users.store.js";
 import { chatsStore } from "../db/chats.store.js";
+import { requestsStore } from "../db/requests.store.js";
 
 let failures = 0;
 
@@ -80,6 +81,65 @@ async function main() {
     deniedNonFriend !== null,
     deniedNonFriend ?? "allowed",
   );
+
+  // ── Blocks + the lazy DM lock (self-healing policy) ───────────────────
+
+  // findDM is a read-only lookup: it must never create a DM.
+  const carol = await usersStore.getOrCreateUserByClerkId("user_carol", { username: "carol" });
+  const dave = await usersStore.getOrCreateUserByClerkId("user_dave", { username: "dave" });
+  check(
+    "findDM returns null when no DM exists",
+    (await chatsStore.findDM(carol.userId, dave.userId)) === null,
+  );
+
+  const dm = await chatsStore.findDM(alice.userId, bob.userId);
+  check("findDM returns the existing DM", dm !== null);
+
+  if (dm) {
+    // Friend pair again (both ways), policy reset open → sends allowed.
+    await requestsStore.addFriendToUser(alice.userId, bob.userId);
+    await requestsStore.addFriendToUser(bob.userId, alice.userId);
+    await chatsStore.updateChatSendPolicy(dm._id, "everyone");
+    const allowedFriends = await chatsStore.sendMessageDeniedReasonLive(dm._id, alice.userId);
+    check("friends with open policy can send", allowedFriends === null, allowedFriends ?? "");
+
+    // One block silences the DM at the gate…
+    await usersStore.blockUser(bob.userId, alice.userId);
+    const deniedBlocked = await chatsStore.sendMessageDeniedReasonLive(dm._id, alice.userId);
+    check(
+      "live gate denies DM send when blocked (either direction)",
+      deniedBlocked !== null,
+      deniedBlocked ?? "allowed",
+    );
+
+    // …and the lazy lock heals the stale "everyone" policy so every
+    // client's UI locks too.
+    const locked = await chatsStore.ensureDirectChatSendPolicy(dm);
+    check("lazy lock fires for a blocked pair", locked === true);
+    const afterLock = await chatsStore.getChatById(dm._id);
+    check("lazy lock persisted (canSendMessages=admins)", afterLock?.canSendMessages === "admins");
+    check(
+      "lazy lock idempotent",
+      (await chatsStore.ensureDirectChatSendPolicy(afterLock ?? dm)) === false,
+    );
+    check("locked chat now denies sends via policy", chatsStore.canSendMessage(afterLock ?? dm, alice.userId) === false);
+
+    // Unblock + still friends → the pair is reconnected; the lazy lock no
+    // longer considers them disconnected (route-level unblock resets the
+    // policy and broadcasts room-update).
+    await usersStore.unblockUser(bob.userId, alice.userId);
+    const reconnected = await chatsStore.ensureDirectChatSendPolicy(afterLock ?? dm) === false;
+    check("unblocked friends are considered connected", reconnected);
+
+    // Cleanup so repeat runs start from the non-friend baseline.
+    await requestsStore.removeFriendFromUser(alice.userId, bob.userId);
+    await requestsStore.removeFriendFromUser(bob.userId, alice.userId);
+    check(
+      "cleanup: friendship removed both ways",
+      !(await usersStore.isFriend(alice.userId, bob.userId)) &&
+        !(await usersStore.isFriend(bob.userId, alice.userId)),
+    );
+  }
 
   if (failures > 0) {
     console.error(`\n${failures} check(s) failed`);

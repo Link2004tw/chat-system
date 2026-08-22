@@ -186,7 +186,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       throw app.httpErrors.unauthorized("Authentication required");
     }
     const { chatId } = request.params;
-    const chat = await chatsStore.getChatById(chatId);
+    let chat = await chatsStore.getChatById(chatId);
     if (!chat) {
       return reply.code(404).send({ message: "Chat not found" });
     }
@@ -195,6 +195,27 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     // private and protected rooms must not leak participant data.
     if (!chatsStore.isUserInChat(chat, clerkUserId) && chat.access !== "public") {
       throw app.httpErrors.forbidden("You are not a member of this chat");
+    }
+    // Self-healing lock: a legacy DM (pre-unfriend-lock data, a partial
+    // removeFriend failure) still says "everyone" and clients render an
+    // enabled input, while sends are denied by the runtime friendship gate.
+    // The first member read flips the policy permanently and pushes the
+    // room-update so open rooms lock their inputs live.
+    if (chat.access === "direct") {
+      const locked = await chatsStore.ensureDirectChatSendPolicy(chat);
+      if (locked) {
+        const updated = await chatsStore.getChatById(chatId);
+        if (updated) {
+          chat = updated;
+          for (const participant of chat.participants) {
+            app.broadcastToUser(participant.user.userId.toString(), {
+              type: "room-update",
+              chatId,
+              updates: { canSendMessages: "admins" },
+            });
+          }
+        }
+      }
     }
     const chatInfo: any = { ...chat };
     const me = await usersStore.getUserByClerkId(clerkUserId);

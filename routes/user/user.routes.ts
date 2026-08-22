@@ -273,6 +273,21 @@ export default async function userRoutes(app: FastifyInstance) {
         return reply.code(404).send({ error: "User not found" });
       }
       await usersStore.blockUser(userId, targetClerkId);
+
+      // Blocks silence an existing DM immediately: flip it read-only for
+      // both sides (same mechanism as an unfriend lock) so open rooms react
+      // live. No DM doc → nothing to silence; dm-start already gates blocks.
+      const dm = await chatsStore.findDM(userId, targetClerkId);
+      if (dm && dm.canSendMessages !== "admins") {
+        await chatsStore.updateChatSendPolicy(dm._id, "admins");
+        const roomUpdate = {
+          type: "room-update" as const,
+          chatId: dm._id,
+          updates: { canSendMessages: "admins" as const },
+        };
+        app.broadcastToUser(userId, roomUpdate);
+        app.broadcastToUser(targetClerkId, roomUpdate);
+      }
       return reply.send({ success: true });
     } catch (err) {
       req.log.error(err);
@@ -286,6 +301,24 @@ export default async function userRoutes(app: FastifyInstance) {
       const userId = (req as AuthenticatedRequest).userId;
       const targetClerkId = (req.params as { clerkId: string }).clerkId;
       await usersStore.unblockUser(userId, targetClerkId);
+
+      // If they are still friends both ways, reopen the DM that blocking had
+      // silenced (mirror of acceptFriendRequest's policy reset). A DM that
+      // was locked by an unfriend stays locked — friends check guards that.
+      const dm = await chatsStore.findDM(userId, targetClerkId);
+      const stillFriends =
+        (await usersStore.isFriend(userId, targetClerkId)) &&
+        (await usersStore.isFriend(targetClerkId, userId));
+      if (dm && stillFriends && dm.canSendMessages === "admins") {
+        await chatsStore.updateChatSendPolicy(dm._id, "everyone");
+        const roomUpdate = {
+          type: "room-update" as const,
+          chatId: dm._id,
+          updates: { canSendMessages: "everyone" as const },
+        };
+        app.broadcastToUser(userId, roomUpdate);
+        app.broadcastToUser(targetClerkId, roomUpdate);
+      }
       return reply.send({ success: true });
     } catch (err) {
       req.log.error(err);
