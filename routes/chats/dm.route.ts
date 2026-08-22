@@ -28,6 +28,9 @@ export default async function dmRoutes(app: FastifyInstance) {
       currentUser.friends.includes(targetUser._id) && targetUser.friends.includes(currentUser._id);
 
     if (!areFriends) {
+      console.log(
+        `[dm] User ${currentUser.username} (${currentUser.userId}) attempted to DM ${targetUser.username} (${targetUser.userId}) but they are not friends`,
+      );
       throw app.httpErrors.forbidden("You must be friends to start a DM");
     }
 
