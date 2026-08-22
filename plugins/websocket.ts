@@ -52,6 +52,10 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
         return;
       }
 
+      // Tag the socket so kick/presence logic can identify its owner
+      // without a registry lookup.
+      (socket as any).clerkUserId = clerkUserId;
+
       // M6: cap concurrent sockets per user (a user flooding connections
       // across many rooms would otherwise grow unbounded state + fan-out).
       if (!tryAcquireSocket(clerkUserId, socket)) {
@@ -208,7 +212,7 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
             };
 
             if (data.type === "file-start") {
-              uploads.handleFileStart(data);
+              await uploads.handleFileStart(data);
               return;
             }
 
@@ -217,9 +221,14 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                 if (typeof data.content !== "string" || !data.content.trim()) return;
 
                 // Read-only / muted / guest rooms: refuse before persisting.
-                const deniedReason = chat
-                  ? chatsStore.sendMessageDeniedReason(chat, clerkUserId)
-                  : null;
+                // Fresh-state variant: the connection-time `chat` snapshot goes
+                // stale when membership/policy/friendship changes mid-session
+                // (unfriend lock, kicks, mutes), which previously let removed
+                // users keep sending until their next reconnect.
+                const deniedReason = await chatsStore.sendMessageDeniedReasonLive(
+                  chatId!,
+                  clerkUserId!,
+                );
                 if (deniedReason) {
                   socket.send(JSON.stringify({ type: "error", text: deniedReason }));
                   return;
@@ -237,8 +246,9 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
 
                 // Resolve @mentions / @all against the room's members. The
                 // raw text is stored as-is; mentions are derived metadata.
+                const currentChat = await chatsStore.getChatById(chatId!);
                 const participantUsers =
-                  (chat?.participants ?? []).map((p: any) => ({
+                  (currentChat?.participants ?? []).map((p: any) => ({
                     userId: p.user.userId,
                     username: p.user.username,
                   })) ?? [];

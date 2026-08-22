@@ -15,6 +15,7 @@ const WS_BASE = "ws://localhost:3001";
 const CLERK_API = "https://api.clerk.com/v1";
 const SK = process.env.CLERK_SECRET_KEY!;
 const ALICE_SESSION = process.env.E2E_ALICE_SESSION!;
+const BOB_SESSION = process.env.E2E_BOB_SESSION!;
 
 let failures = 0;
 let checks = 0;
@@ -42,12 +43,13 @@ async function mintToken(sessionId: string): Promise<string> {
 }
 
 async function main() {
-  if (!SK || !ALICE_SESSION) {
-    console.error("Missing CLERK_SECRET_KEY / E2E_ALICE_SESSION");
+  if (!SK || !ALICE_SESSION || !BOB_SESSION) {
+    console.error("Missing CLERK_SECRET_KEY / E2E_ALICE_SESSION / E2E_BOB_SESSION");
     process.exit(2);
   }
 
   const alice = await mintToken(ALICE_SESSION);
+  const bob = await mintToken(BOB_SESSION);
 
   // Find the E2E group created by e2e-http.ts.
   const byName = await fetch(
@@ -202,6 +204,70 @@ async function main() {
     bDoc?.content === "cross-room delete target",
     bDoc,
   );
+
+  // Phase 6: mid-session permission changes must bind open sockets
+  // (stale-snapshot regression — the "ex-friend keeps sending" bug).
+  console.log("\nphase 6: unfriend mid-session → open socket denied…");
+  // Alice + bob are friends (e2e-http.ts section [2]) sharing the DM.
+  const dmStart = await fetch(`${BASE}/api/chats/dm/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(alice) },
+    body: JSON.stringify({ userId: "user_3HroTPVIlZKPFtbx7QA8Iq6QtUb" }),
+  });
+  const dmData = (await dmStart.json()) as { chatId?: string };
+  check("dm/start resolves", [200, 201].includes(dmStart.status) && !!dmData.chatId, dmData);
+  const dmChatId = dmData.chatId!;
+
+  // Bob opens a socket to the DM and waits for Welcome.
+  const wsDm = await openRoomSocket(dmChatId, bob);
+
+  // While bob is connected, alice removes him as a friend (locks the DM).
+  const unfriend = await fetch(`${BASE}/api/user/friends/user_3HroTPVIlZKPFtbx7QA8Iq6QtUb`, {
+    method: "DELETE",
+    headers: authHeader(alice),
+  });
+  check("alice unfriended bob", unfriend.status === 200, unfriend.status);
+
+  // Bob sends over the STILL-OPEN socket — must be rejected now.
+  let denial: any = null;
+  const staleEcho: any[] = [];
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 3000);
+    wsDm.onmessage = (ev) => {
+      const m = JSON.parse(ev.data as string);
+      // The unfriend lock denies via the admins-only policy; the live
+      // friendship check is the second line of defense.
+      if (
+        m.type === "error" &&
+        (/(friend|admin)/i.test(m.text ?? "") || /not a member/i.test(m.text ?? ""))
+      ) {
+        denial = m;
+        clearTimeout(timer);
+        resolve();
+      } else if (m.type === "message") {
+        staleEcho.push(m);
+      }
+    };
+    wsDm.send(
+      JSON.stringify({
+        type: "message",
+        content: "should be denied post-unfriend",
+        contentType: "text",
+        pendingId: "ws-roundtrip-6",
+      }),
+    );
+  });
+  check("post-unfriend send denied on open socket", !!denial, denial);
+  check("no message was persisted via stale state", staleEcho.length === 0, staleEcho);
+  wsDm.close();
+
+  // Restore friendship so repeat runs work.
+  await fetch(`${BASE}/api/user/friends`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeader(alice) },
+    body: JSON.stringify({ targetClerkId: "user_3HroTPVIlZKPFtbx7QA8Iq6QtUb" }),
+  }).catch(() => {});
+  await fetch(`${BASE}/api/user/friends/requests`).catch(() => {});
 
   // Cleanup the temp chat.
   await fetch(`${BASE}/api/chats/${chatB._id}`, {

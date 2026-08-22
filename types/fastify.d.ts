@@ -175,6 +175,8 @@ declare module "fastify" {
   interface FastifyInstance {
     broadcastToUser: (userId: string, payload: ChatListBroadcast) => void;
     broadcastToChat: (chatId: string, payload: BroadcastMessage) => void;
+    /** Force-closes a user's open /ws/chat sockets in one room. */
+    closeSocketsFor: (chatId: string, clerkUserId: string) => void;
     chatService: ChatService;
     userListClients: Map<string, Set<WebSocket>>;
   }

@@ -317,6 +317,12 @@ export class UsersStore {
     return owner?.blocked.includes(targetClerkId) ?? false;
   }
 
+  /** Whether [clerkId] and [otherClerkId] are currently friends. */
+  async isFriend(clerkId: string, otherClerkId: string): Promise<boolean> {
+    const user = await this.getUserByClerkId(clerkId);
+    return user?.friends.includes(otherClerkId) ?? false;
+  }
+
   /** The Clerk ids [clerkId] has blocked (their own list — one-way view). */
   async getBlockedIds(clerkId: string): Promise<string[]> {
     const user = await this.getUserByClerkId(clerkId);

@@ -16,7 +16,7 @@ import { ChatService } from "./services/chat.service.js";
 import routes from "./routes/index.js";
 import { initCouch } from "./db/couch.js";
 import * as cache from "./db/cache.js";
-import { broadcastToChat } from "./utils/broadcast.js";
+import { broadcastToChat, closeSocketsFor } from "./utils/broadcast.js";
 
 dns.setDefaultResultOrder("ipv4first");
 
@@ -39,6 +39,7 @@ app.register(fastifySwagger, {
 });
 
 app.decorate("broadcastToChat", broadcastToChat);
+app.decorate("closeSocketsFor", closeSocketsFor);
 
 await app.register(websocket);
 

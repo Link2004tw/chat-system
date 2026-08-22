@@ -56,8 +56,8 @@ export class SocketUploadManager {
   }
 
   /** Handles a parsed `file-start` frame: validation + ack/rejection. */
-  handleFileStart(data: FileStartFrame): void {
-    const { socket, chat, chatId, clerkUserId } = this.deps;
+  async handleFileStart(data: FileStartFrame): Promise<void> {
+    const { socket, chatId, clerkUserId } = this.deps;
 
     // Only one upload per socket: a client that starts a second
     // upload while one is still buffering would silently orphan the
@@ -73,10 +73,12 @@ export class SocketUploadManager {
     }
 
     // Read-only / muted / guest rooms: refuse before buffering any
-    // chunks or touching Cloudinary.
-    const deniedReason = chat
-      ? chatsStore.sendMessageDeniedReason(chat, clerkUserId)
-      : null;
+    // chunks or touching Cloudinary. Fresh-state gate — same rationale
+    // as the message path (mid-session permission changes must bind).
+    const deniedReason = await chatsStore.sendMessageDeniedReasonLive(
+      chatId,
+      clerkUserId,
+    );
     if (deniedReason) {
       socket.send(JSON.stringify({ type: "error", text: deniedReason }));
       return;

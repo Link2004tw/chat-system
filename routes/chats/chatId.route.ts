@@ -601,6 +601,9 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       }
 
       await app.chatService.leaveChat(chatId, targettedUserId);
+    // Server-side enforcement: drop the kicked user's open sockets so they
+    // lose the write path immediately (the stale-snapshot class of bug).
+    app.closeSocketsFor(chatId, targettedUserId);
 
       const targetUser = await usersStore.getUserByClerkId(targettedUserId);
 

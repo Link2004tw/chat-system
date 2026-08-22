@@ -362,6 +362,31 @@ export class ChatsStore {
   }
 
   /**
+   * Fresh-state send gate for long-lived socket connections. Re-reads the
+   * chat through the ChatView cache — coherent, because every membership /
+   * policy write goes through patchChat which invalidates it — so changes
+   * made mid-session (unfriend lock, kicks, mutes, send-policy flips) apply
+   * to open sockets immediately instead of at their next reconnect.
+   *
+   * Defense-in-depth for `direct` chats: also requires the pair to still be
+   * friends right now, so a DM that somehow escaped the unfriend lock (e.g.
+   * data predating it) can never become an ex-friend write path.
+   */
+  async sendMessageDeniedReasonLive(chatId: string, clerkId: string): Promise<string | null> {
+    const chat = await this.getChatById(chatId);
+    if (!chat) return "You're not a member of this chat";
+    const reason = this.sendMessageDeniedReason(chat, clerkId);
+    if (reason) return reason;
+    if (chat.access === "direct") {
+      const other = chat.participants.find((p) => p.user.userId !== clerkId);
+      if (other && !(await usersStore.isFriend(clerkId, other.user.userId))) {
+        return "You must be friends to send messages in this chat";
+      }
+    }
+    return null;
+  }
+
+  /**
    * Marks the newest message as read for [clerkId] (mirrors makeAsRead).
    * Uses the chat doc's lastMessage fields, maintained by message creation.
    */

@@ -30,6 +30,26 @@ export function broadcastToChat(chatId: string, payload: BroadcastMessage) {
 }
 
 /**
+ * Force-closes every open `/ws/chat` socket [clerkUserId] holds in [chatId].
+ * Enforcement backstop for kicks: the client is expected to react to the
+ * `kicked` broadcast, but a misbehaving client must lose the write path
+ * immediately, not at its next reconnect.
+ */
+export function closeSocketsFor(chatId: string, clerkUserId: string) {
+  const clients = chatClients.get(chatId);
+  if (!clients) return;
+  for (const ws of clients) {
+    if ((ws as any).clerkUserId === clerkUserId) {
+      try {
+        ws.close(1008, "Removed from chat");
+      } catch {
+        // Already closing/closed.
+      }
+    }
+  }
+}
+
+/**
  * Fans out a system message as a room `message` frame (centered system row on
  * the client). Used by kick/leave/role-change and friend-removal routes so
  * open rooms see the row live and the history replay shares its identity.

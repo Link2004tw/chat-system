@@ -10,6 +10,7 @@
 
 import "dotenv/config";
 import { usersStore } from "../db/users.store.js";
+import { chatsStore } from "../db/chats.store.js";
 
 let failures = 0;
 
@@ -67,6 +68,18 @@ async function main() {
   // an empty blocked array (schema .default([])).
   const fresh = await usersStore.getOrCreateUserByClerkId("rl-test-legacy-user");
   check("legacy/new doc defaults to empty blocked list", Array.isArray(fresh.blocked) && fresh.blocked.length === 0);
+
+  // Live send gate: non-friends can't write into a DM even when membership
+  // and policy would otherwise allow it (fresh-state defense-in-depth).
+  const dmKey = [alice.userId, bob.userId].sort().join("_");
+  await chatsStore.getOrCreateDMIds(alice.userId, bob.userId);
+  await chatsStore.updateChatSendPolicy(dmKey, "everyone");
+  const deniedNonFriend = await chatsStore.sendMessageDeniedReasonLive(dmKey, alice.userId);
+  check(
+    "live gate denies DM send between non-friends",
+    deniedNonFriend !== null,
+    deniedNonFriend ?? "allowed",
+  );
 
   if (failures > 0) {
     console.error(`\n${failures} check(s) failed`);
