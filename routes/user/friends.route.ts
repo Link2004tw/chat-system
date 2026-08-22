@@ -225,6 +225,17 @@ export default async function friendRoutes(app: FastifyInstance) {
           requestId,
           from: await toUserRef(req.userId!),
         });
+        // Mirror of the unfriend lock: push the policy reset to BOTH open
+        // DM rooms so a locked input unlocks instantly (without this, the
+        // room keeps its stale `canSendMessages: "admins"` until reopened).
+        const acceptorId = req.userId!;
+        const unlockUpdate = {
+          type: "room-update" as const,
+          chatId: result.dmChatId,
+          updates: { canSendMessages: "everyone" as const },
+        };
+        app.broadcastToUser(result.from, unlockUpdate);
+        app.broadcastToUser(acceptorId, unlockUpdate);
         return { success: true, message: "Friend request accepted" };
       } catch (err) {
         const mapped = requestErrorHttp(err, reply);

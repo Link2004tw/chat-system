@@ -298,11 +298,13 @@ export class RequestsStore {
   }
 
   /** Accepts a pending request sent to [clerkId]; adds mutual friendship.
-   * Returns the original sender's clerkId so the route can notify them. */
+   * Returns the original sender's clerkId (so the route can notify them) and
+   * the DM chat id (so the route can broadcast the policy reset to both
+   * participants' open rooms). */
   async acceptFriendRequest(
     requestId: string,
     clerkId: string,
-  ): Promise<{ success: boolean; from: string }> {
+  ): Promise<{ success: boolean; from: string; dmChatId: string }> {
     const found = await loadRequest(requestId);
     if (!found) {
       console.log(`[friend-request] User ${clerkId} attempted to accept request ${requestId} but it was not found`);
@@ -333,7 +335,7 @@ export class RequestsStore {
     // re-added friends can chat again.
     const dmChatId = await chatsStore.getOrCreateDMIds(found.doc.from, clerkId);
     await chatsStore.updateChatSendPolicy(dmChatId, "everyone");
-    return { success: true, from: found.doc.from };
+    return { success: true, from: found.doc.from, dmChatId };
   }
 
   /** Declines a pending request sent to [clerkId]. Returns the original
