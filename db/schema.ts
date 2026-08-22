@@ -107,6 +107,8 @@ export const CouchUserSchema = z
     username: z.string(),
     profileImageUrl: z.string(),
     friends: z.array(z.string()),
+    /** Clerk ids this user has blocked (spec §14 "Blocked Users"). */
+    blocked: z.array(z.string()).default([]),
     deviceToken: z.string(),
     encPublicKey: z.string(),
     encPublicKeyVersion: z.number(),

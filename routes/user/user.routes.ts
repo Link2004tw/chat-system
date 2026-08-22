@@ -240,6 +240,59 @@ export default async function userRoutes(app: FastifyInstance) {
     }
   });
 
+  // ── Blocking (spec §14) ──────────────────────────────────────────────
+
+  /** GET /user/blocked → minimal profiles of everyone the caller blocked. */
+  app.get("/blocked", { preHandler: requireAuthAndAttachUser }, async (req, reply) => {
+    try {
+      const userId = (req as AuthenticatedRequest).userId;
+      const ids = await usersStore.getBlockedIds(userId);
+      const users = await Promise.all(
+        ids.map(async (id) => {
+          const u = await usersStore.getUserByClerkId(id);
+          return u ? { clerkId: u.userId, username: u.username, imageUrl: u.profileImageUrl || null } : null;
+        }),
+      );
+      return reply.send(users.filter(Boolean));
+    } catch (err) {
+      req.log.error(err);
+      return reply.code(500).send({ error: "Failed to list blocked users" });
+    }
+  });
+
+  /** PUT /user/blocked/:clerkId → block a user (idempotent). */
+  app.put("/blocked/:clerkId", { preHandler: requireAuthAndAttachUser }, async (req, reply) => {
+    try {
+      const userId = (req as AuthenticatedRequest).userId;
+      const targetClerkId = (req.params as { clerkId: string }).clerkId;
+      if (targetClerkId === userId) {
+        return reply.code(400).send({ error: "You cannot block yourself" });
+      }
+      const target = await usersStore.getUserByClerkId(targetClerkId);
+      if (!target) {
+        return reply.code(404).send({ error: "User not found" });
+      }
+      await usersStore.blockUser(userId, targetClerkId);
+      return reply.send({ success: true });
+    } catch (err) {
+      req.log.error(err);
+      return reply.code(500).send({ error: "Failed to block user" });
+    }
+  });
+
+  /** DELETE /user/blocked/:clerkId → unblock a user (idempotent). */
+  app.delete("/blocked/:clerkId", { preHandler: requireAuthAndAttachUser }, async (req, reply) => {
+    try {
+      const userId = (req as AuthenticatedRequest).userId;
+      const targetClerkId = (req.params as { clerkId: string }).clerkId;
+      await usersStore.unblockUser(userId, targetClerkId);
+      return reply.send({ success: true });
+    } catch (err) {
+      req.log.error(err);
+      return reply.code(500).send({ error: "Failed to unblock user" });
+    }
+  });
+
   app.get("/:clerkId", { preHandler: requireAuthAndAttachUser }, async (req, reply) => {
     try {
       const userId = (req as AuthenticatedRequest).userId;
@@ -250,6 +303,12 @@ export default async function userRoutes(app: FastifyInstance) {
       const targetUser = await usersStore.getUserByClerkId(targetClerkId);
       if (!targetUser) {
         console.log("User not found for clerkId:", targetClerkId);
+        return reply.code(404).send({ error: "User not found" });
+      }
+
+      // Spec §14: a blocked user cannot see the blocker's profile. Same 404
+      // as a missing user, so being blocked is indistinguishable.
+      if (await usersStore.isBlocked(targetClerkId, userId)) {
         return reply.code(404).send({ error: "User not found" });
       }
 

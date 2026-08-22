@@ -115,21 +115,9 @@ await app.register(import("@fastify/multipart"), {
 });
 app.register(routes, { prefix: "/api" });
 
-app.get("/test-auth", async (request, reply) => {
-  const { userId } = app.getAuth(request);
-  if (!userId) {
-    return reply.code(401).send({ message: "Not authenticated" });
-  }
-
-  const user = await app.clerk.users.getUser(userId);
-
-  return {
-    message: "You are authenticated!",
-    userId,
-    username: user?.username || "No username",
-  };
-});
-app.get("/", async () => ({ hello: "Fastify with TS!" }));
+// (Debug endpoints removed pre-deploy: `/test-auth` echoed the caller's
+// identity and `/` was a placeholder health check. Use `/health`-style
+// monitoring against the real API surface instead.)
 
 // Log every error response so failures are visible in the server output,
 // no matter how the error was produced (uncaught exceptions, route-caught

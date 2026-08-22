@@ -9,6 +9,7 @@ import { requestsStore } from "../../db/requests.store.js";
 import { normalizeRoomName } from "../../utils/roomName.js";
 import { isValidImageUrl } from "../../utils/image-url.js";
 import { broadcastSystemMessage } from "../../utils/broadcast.js";
+import { checkActionLimit, limitMessage } from "../../utils/rate-limit.js";
 
 interface UpdateNameBody {
   name: string;
@@ -296,6 +297,14 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       if (!requester || !["owner", "admin"].includes(requester.role)) {
         return reply.code(403).send({ message: "Not allowed" });
       }
+
+      // Spec §14: max 20 room invites per hour per user.
+      const inviteLimit = await checkActionLimit("invite", currentUser.userId);
+      if (!inviteLimit.allowed) {
+        reply.header("Retry-After", inviteLimit.retryAfterSeconds);
+        return reply.code(429).send({ message: limitMessage("invite") });
+      }
+
       const userToInvite = await usersStore.getUserByUsername(username.trim());
 
       if (!userToInvite) {
@@ -306,6 +315,16 @@ export default async function chatIdRoutes(app: FastifyInstance) {
 
       if (exists) {
         return reply.code(400).send({ message: "User already in chat" });
+      }
+
+      // Spec §14: blocks gate invites. Target-blocked-inviter reuses the
+      // generic invite rejection so being blocked isn't distinguishable;
+      // inviter-blocked-target says so plainly.
+      if (await usersStore.isBlocked(userToInvite.userId, currentUser.userId)) {
+        return reply.code(403).send({ message: "Only friends can be invited to rooms" });
+      }
+      if (await usersStore.isBlocked(currentUser.userId, userToInvite.userId)) {
+        return reply.code(400).send({ message: "You blocked this user" });
       }
 
       // Phase 16: only friends can be added to rooms — enforced server-side
@@ -427,6 +446,13 @@ export default async function chatIdRoutes(app: FastifyInstance) {
 
       if (isParticipant) {
         throw app.httpErrors.conflict("You are already a member of this chat");
+      }
+
+      // Spec §14: max 5 join requests per hour per user.
+      const jrLimit = await checkActionLimit("join-request", clerkUserId!);
+      if (!jrLimit.allowed) {
+        reply.header("Retry-After", jrLimit.retryAfterSeconds);
+        return reply.code(429).send({ message: limitMessage("join-request") });
       }
 
       // Create join request (throws RequestError when one is already pending)

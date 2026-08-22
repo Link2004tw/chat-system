@@ -5,6 +5,7 @@ import { RequestError } from "../../db/requests.store.js";
 import { usersStore } from "../../db/users.store.js";
 import { chatsStore } from "../../db/chats.store.js";
 import { broadcastSystemMessage } from "../../utils/broadcast.js";
+import { checkActionLimit, limitMessage } from "../../utils/rate-limit.js";
 
 type AuthenticatedRequest = FastifyRequest & {
   userId: string; // we'll get it from clerk in preHandler
@@ -146,6 +147,22 @@ export default async function friendRoutes(app: FastifyInstance) {
 
       if (!targetClerkId) {
         return reply.code(400).send({ error: "targetClerkId is required" });
+      }
+
+      // Spec §14: max 10 friend requests per hour per user.
+      const limit = await checkActionLimit("friend-request", req.userId!);
+      if (!limit.allowed) {
+        reply.header("Retry-After", limit.retryAfterSeconds);
+        return reply.code(429).send({ error: limitMessage("friend-request") });
+      }
+
+      // Spec §14: blocks gate friend requests. Target-blocked-sender gets a
+      // generic rejection (no leak); sender-blocked-target gets plain copy.
+      if (await usersStore.isBlocked(req.userId!, targetClerkId)) {
+        return reply.code(400).send({ error: "You blocked this user. Unblock them first." });
+      }
+      if (await usersStore.isBlocked(targetClerkId, req.userId!)) {
+        return reply.code(403).send({ error: "Cannot send request" });
       }
 
       try {

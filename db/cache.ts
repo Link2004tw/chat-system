@@ -25,6 +25,9 @@ interface RedisLike {
   // redis v6 DEL takes a single RedisVariadicArgument (one array or one key) —
   // extra positional args are silently dropped, so always pass an array.
   del(keys: string[]): Promise<unknown>;
+  incr(key: string): Promise<number>;
+  pExpire(key: string, ms: number): Promise<unknown>;
+  pTtl(key: string): Promise<number>;
   sAdd(key: string, member: string): Promise<unknown>;
   sRem(key: string, member: string): Promise<unknown>;
   sMembers(key: string): Promise<string[]>;
@@ -121,6 +124,61 @@ export async function del(key: string): Promise<void> {
   } catch (err) {
     console.warn(`[cache] del failed for ${key}:`, err instanceof Error ? err.message : err);
   }
+}
+
+// ── Rate-limit counters ─────────────────────────────────────────────────
+// Unlike the read-through cache above, these fall back to in-process memory
+// when Redis is down/unset — a silently disabled limiter would be a security
+// hole. Single-process deploys are fully covered by the fallback; multi-
+// process deploys get exact counts via the shared Redis window.
+
+const _memCounters = new Map<string, { count: number; resetAt: number }>();
+
+function memIncrWindow(key: string, windowMs: number): { count: number; resetInMs: number } {
+  const now = Date.now();
+  const entry = _memCounters.get(key);
+  if (!entry || entry.resetAt <= now) {
+    // Opportunistic prune so dead windows don't accumulate forever.
+    if (_memCounters.size > 10_000) {
+      for (const [k, v] of _memCounters) {
+        if (v.resetAt <= now) _memCounters.delete(k);
+      }
+    }
+    _memCounters.set(key, { count: 1, resetAt: now + windowMs });
+    return { count: 1, resetInMs: windowMs };
+  }
+  entry.count += 1;
+  return { count: entry.count, resetInMs: entry.resetAt - now };
+}
+
+/**
+ * Atomic fixed-window counter (INCR + PEXPIRE on first hit). Returns the
+ * hit count within the current window and how long until it resets.
+ */
+export async function incrWindow(
+  key: string,
+  windowMs: number,
+): Promise<{ count: number; resetInMs: number }> {
+  if (_healthy && _client) {
+    try {
+      const count = await _client.incr(key);
+      if (count === 1) {
+        await _client.pExpire(key, windowMs);
+        return { count, resetInMs: windowMs };
+      }
+      const ttl = await _client.pTtl(key);
+      // -1 (no expiry — shouldn't happen) / -2 (expired between calls):
+      // treat as a fresh window rather than an infinite retry-after.
+      const resetInMs = ttl > 0 ? ttl : windowMs;
+      return { count, resetInMs };
+    } catch (err) {
+      console.warn(
+        `[cache] incrWindow failed for ${key}:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+  return memIncrWindow(key, windowMs);
 }
 
 // ── Namespaced helpers ───────────────────────────────────────────────────

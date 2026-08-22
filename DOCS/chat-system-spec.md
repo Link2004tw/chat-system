@@ -414,16 +414,19 @@ If any check fails, the message is rejected with a descriptive reason.
 
 ### Rate Limiting
 
-- **Purpose**: Prevent spam and abuse on invites, messages, friend requests, and join requests.
-- **Scope**: Per-user rate limits on:
-  - Friend requests (e.g., max 10/hour)
-  - Room invites (e.g., max 20/hour)
-  - Message sending (e.g., max 30/minute)
-  - Join requests (e.g., max 5/hour)
+> **Status: implemented** (see `utils/rate-limit.ts` + `db/cache.ts incrWindow`).
+> Fixed-window counters keyed by `userId + action`; Redis-backed with an
+> in-process memory fallback so limits still enforce when Redis is down.
+> Returns `429 Too Many Requests` with a `Retry-After` header.
+
+- **Scope**: per-user caps on:
+  - Friend requests (10/hour)
+  - Room invites (20/hour)
+  - Message sending (30/minute — shared counter across REST and WebSocket paths)
+  - Join requests (5/hour)
 - **Implementation notes**:
-  - Use a sliding-window or token-bucket algorithm.
-  - Return `429 Too Many Requests` with a `Retry-After` header.
-  - Consider per-room limits for messages (anti-spam in large rooms).
+  - `@fastify/rate-limit` remains as the coarse global band (100 req/min).
+  - Per-room message limits (anti-spam in large rooms) are still open.
 
 ---
 

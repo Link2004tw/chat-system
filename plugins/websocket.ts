@@ -11,6 +11,7 @@ import { chatClients, notifyNewMessage } from "../utils/broadcast.js";
 import type { BroadcastMessage, PresenceUser } from "./websocket/types.js";
 import { SocketUploadManager } from "./websocket/upload.js";
 import { FrameRateLimiter, tryAcquireSocket, releaseSocket } from "./websocket/rate-limit.js";
+import { checkActionLimit, limitMessage } from "../utils/rate-limit.js";
 export type { BroadcastMessage };
 
 declare module "fastify" {
@@ -221,6 +222,16 @@ const websocketChatPlugin: FastifyPluginAsync = async (fastify) => {
                   : null;
                 if (deniedReason) {
                   socket.send(JSON.stringify({ type: "error", text: deniedReason }));
+                  return;
+                }
+
+                // Spec §14: max 30 messages per minute per user (mirrors the
+                // REST gate). Shared counter across both paths.
+                const msgLimit = await checkActionLimit("message", clerkUserId!);
+                if (!msgLimit.allowed) {
+                  socket.send(
+                    JSON.stringify({ type: "error", text: limitMessage("message") }),
+                  );
                   return;
                 }
 

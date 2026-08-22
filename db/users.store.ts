@@ -67,6 +67,7 @@ function toUser(doc: unknown): CouchUser {
     username: d.username,
     profileImageUrl: d.profileImageUrl,
     friends: d.friends,
+    blocked: d.blocked,
     deviceToken: d.deviceToken,
     encPublicKey: d.encPublicKey,
     encPublicKeyVersion: d.encPublicKeyVersion,
@@ -174,6 +175,7 @@ export class UsersStore {
       username: "",
       profileImageUrl: input.profileImageUrl ?? "",
       friends: [] as string[],
+      blocked: [] as string[],
       deviceToken: "",
       encPublicKey: "",
       encPublicKeyVersion: 0,
@@ -305,6 +307,44 @@ export class UsersStore {
       } as unknown as DocumentGetResponse & CouchUser);
     });
     return updated ?? null;
+  }
+
+  // ── Blocking (spec §14 "Blocked Users") ───────────────────────────────
+
+  /** Whether [ownerId] has blocked [targetClerkId]. */
+  async isBlocked(ownerId: string, targetClerkId: string): Promise<boolean> {
+    const owner = await this.getUserByClerkId(ownerId);
+    return owner?.blocked.includes(targetClerkId) ?? false;
+  }
+
+  /** The Clerk ids [clerkId] has blocked (their own list — one-way view). */
+  async getBlockedIds(clerkId: string): Promise<string[]> {
+    const user = await this.getUserByClerkId(clerkId);
+    return user?.blocked ?? [];
+  }
+
+  /** Blocks [targetClerkId] (idempotent). Gates new DMs, friend requests
+   * and invites; existing group memberships are unaffected. */
+  async blockUser(clerkId: string, targetClerkId: string): Promise<void> {
+    if (clerkId === targetClerkId) throw new Error("Cannot block yourself");
+    const current = await this.getBlockedIds(clerkId);
+    if (current.includes(targetClerkId)) return;
+    await this.retryRmw(clerkId, {
+      blocked: [...current, targetClerkId],
+      updatedAt: new Date().toISOString(),
+    });
+    await cache.invalidateUser(clerkId);
+  }
+
+  /** Removes [targetClerkId] from the blocklist (idempotent). */
+  async unblockUser(clerkId: string, targetClerkId: string): Promise<void> {
+    const current = await this.getBlockedIds(clerkId);
+    if (!current.includes(targetClerkId)) return;
+    await this.retryRmw(clerkId, {
+      blocked: current.filter((id) => id !== targetClerkId),
+      updatedAt: new Date().toISOString(),
+    });
+    await cache.invalidateUser(clerkId);
   }
 
   // ── Push + device keys ────────────────────────────────────────────────

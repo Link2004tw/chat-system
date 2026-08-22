@@ -3,6 +3,7 @@ import { getOrCreateUserById } from "../../services/user.service.js";
 import { chatsStore } from "../../db/chats.store.js";
 import { messagesStore } from "../../db/messages.store.js";
 import { notifyNewMessage } from "../../utils/broadcast.js";
+import { checkActionLimit, limitMessage } from "../../utils/rate-limit.js";
 
 interface SendMessageBody {
   content: string;
@@ -93,6 +94,13 @@ export default async function messagesRoutes(app: FastifyInstance) {
     const deniedReason = chatsStore.sendMessageDeniedReason(chat, clerkUserId);
     if (deniedReason) {
       throw app.httpErrors.forbidden(deniedReason);
+    }
+
+    // Spec §14: max 30 messages per minute per user (mirrors the WS gate).
+    const msgLimit = await checkActionLimit("message", clerkUserId);
+    if (!msgLimit.allowed) {
+      reply.header("Retry-After", msgLimit.retryAfterSeconds);
+      throw app.httpErrors.tooManyRequests(limitMessage("message"));
     }
 
     const message = await messagesStore.createMessage({

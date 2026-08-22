@@ -174,14 +174,19 @@ export class RequestsStore {
     message?: string,
   ): Promise<{ success: boolean; requestId: string }> {
     if (senderId === targetClerkId) {
+      console.log(`[friend-request] User ${senderId} attempted to send a friend request to themselves`);
       throw new RequestError("self", "Cannot send request to yourself");
     }
     const [sender, target] = await Promise.all([
       usersStore.getUserByClerkId(senderId),
       usersStore.getUserByClerkId(targetClerkId),
     ]);
-    if (!sender || !target) throw new RequestError("not-found", "User not found");
+    if (!sender || !target) {
+      console.log(`[friend-request] User not found: sender=${senderId} (${!!sender}), target=${targetClerkId} (${!!target})`);
+      throw new RequestError("not-found", "User not found");
+    }
     if (sender.friends.includes(targetClerkId)) {
+      console.log(`[friend-request] User ${sender.username} (${senderId}) attempted to send a friend request to ${target.username} (${targetClerkId}) but they are already friends`);
       throw new RequestError("already-friends", "Already friends");
     }
 
@@ -204,6 +209,7 @@ export class RequestsStore {
         .get(id)
         .catch(() => null);
       if (existing && asRecord(existing).status === "pending") {
+        console.log(`[friend-request] User ${senderId} attempted to send a friend request to ${targetClerkId} but one is already pending`);
         throw new RequestError("already-pending", "Friend request already exists");
       }
       try {
@@ -298,11 +304,16 @@ export class RequestsStore {
     clerkId: string,
   ): Promise<{ success: boolean; from: string }> {
     const found = await loadRequest(requestId);
-    if (!found) throw new RequestError("not-found", "Request not found");
+    if (!found) {
+      console.log(`[friend-request] User ${clerkId} attempted to accept request ${requestId} but it was not found`);
+      throw new RequestError("not-found", "Request not found");
+    }
     if (found.doc.to !== clerkId) {
+      console.log(`[friend-request] User ${clerkId} attempted to accept request ${requestId} (from=${found.doc.from}, to=${found.doc.to}) but is not the recipient`);
       throw new RequestError("not-authorized", "Not authorized to accept this request");
     }
     if (found.doc.status !== "pending") {
+      console.log(`[friend-request] User ${clerkId} attempted to accept request ${requestId} but it is already ${found.doc.status}`);
       throw new RequestError("already-processed", "Request already processed");
     }
 
@@ -328,11 +339,16 @@ export class RequestsStore {
   /** Declines a pending request sent to [clerkId]. */
   async declineFriendRequest(requestId: string, clerkId: string): Promise<{ success: boolean }> {
     const found = await loadRequest(requestId);
-    if (!found) throw new RequestError("not-found", "Request not found");
+    if (!found) {
+      console.log(`[friend-request] User ${clerkId} attempted to decline request ${requestId} but it was not found`);
+      throw new RequestError("not-found", "Request not found");
+    }
     if (found.doc.to !== clerkId) {
+      console.log(`[friend-request] User ${clerkId} attempted to decline request ${requestId} (from=${found.doc.from}, to=${found.doc.to}) but is not the recipient`);
       throw new RequestError("not-authorized", "Not authorized to decline this request");
     }
     if (found.doc.status !== "pending") {
+      console.log(`[friend-request] User ${clerkId} attempted to decline request ${requestId} but it is already ${found.doc.status}`);
       throw new RequestError("already-processed", "Request already processed");
     }
     await friendRequests().insert(
@@ -350,11 +366,16 @@ export class RequestsStore {
   /** Cancels (deletes) the caller's own pending outgoing request. */
   async cancelFriendRequest(requestId: string, clerkId: string): Promise<{ success: boolean }> {
     const found = await loadRequest(requestId);
-    if (!found) throw new RequestError("not-found", "Request not found");
+    if (!found) {
+      console.log(`[friend-request] User ${clerkId} attempted to cancel request ${requestId} but it was not found`);
+      throw new RequestError("not-found", "Request not found");
+    }
     if (found.doc.from !== clerkId) {
+      console.log(`[friend-request] User ${clerkId} attempted to cancel request ${requestId} (from=${found.doc.from}, to=${found.doc.to}) but is not the sender`);
       throw new RequestError("not-authorized", "You can only cancel your own requests");
     }
     if (found.doc.status !== "pending") {
+      console.log(`[friend-request] User ${clerkId} attempted to cancel request ${requestId} but it is already ${found.doc.status}`);
       throw new RequestError("already-processed", "Request already processed — cannot cancel");
     }
     await friendRequests().destroy(requestId, found.rev);

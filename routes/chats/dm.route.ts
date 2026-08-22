@@ -1,6 +1,7 @@
 // src/routes/chats/dm.route.ts
 import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
+import { usersStore } from "../../db/users.store.js";
 
 export default async function dmRoutes(app: FastifyInstance) {
   // Middleware to get authenticated user
@@ -32,6 +33,17 @@ export default async function dmRoutes(app: FastifyInstance) {
         `[dm] User ${currentUser.username} (${currentUser.userId}) attempted to DM ${targetUser.username} (${targetUser.userId}) but they are not friends`,
       );
       throw app.httpErrors.forbidden("You must be friends to start a DM");
+    }
+
+    // Spec §14: blocks gate new DM creation in both directions. If the
+    // TARGET has blocked the initiator, respond exactly like non-friends so
+    // being blocked stays indistinguishable; if the INITIATOR did the
+    // blocking, say so plainly (it's their own action).
+    if (await usersStore.isBlocked(userId, clerkUserId)) {
+      throw app.httpErrors.forbidden("You must be friends to start a DM");
+    }
+    if (await usersStore.isBlocked(clerkUserId, userId)) {
+      throw app.httpErrors.badRequest("Unblock this user before messaging them");
     }
 
     // CouchDB DMs use the sorted Clerk-ID pair as the doc id, so a
