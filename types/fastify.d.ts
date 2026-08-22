@@ -21,6 +21,8 @@ export type ChatListBroadcast =
   | RoomUpdate
   | FriendRequestNotification
   | FriendRequestAcceptedNotification
+  | FriendRequestCancelledNotification
+  | FriendRequestDeclinedNotification
   | FriendRemovedNotification
   | DictionaryUpdateNotification;
 
@@ -162,6 +164,22 @@ interface FriendRequestAcceptedNotification {
   type: "friend-request-accepted";
   requestId: string;
   from: FriendUserRef; // the acceptor
+}
+
+/** Request cancelled by its sender — pushed to the RECIPIENT so their
+ * pending incoming tile disappears live (silent). */
+interface FriendRequestCancelledNotification {
+  type: "friend-request-cancelled";
+  requestId: string;
+  from: FriendUserRef; // the sender who cancelled
+}
+
+/** Request declined by its recipient — pushed to the ORIGINAL SENDER so
+ * their pending outgoing tile disappears live (silent). */
+interface FriendRequestDeclinedNotification {
+  type: "friend-request-declined";
+  requestId: string;
+  from: FriendUserRef; // the recipient who declined
 }
 
 /** Dictionary updated — pushed to chat members so they re-fetch silently. */

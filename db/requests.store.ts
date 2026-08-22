@@ -336,8 +336,12 @@ export class RequestsStore {
     return { success: true, from: found.doc.from };
   }
 
-  /** Declines a pending request sent to [clerkId]. */
-  async declineFriendRequest(requestId: string, clerkId: string): Promise<{ success: boolean }> {
+  /** Declines a pending request sent to [clerkId]. Returns the original
+   * sender's clerkId so the route can live-notify them. */
+  async declineFriendRequest(
+    requestId: string,
+    clerkId: string,
+  ): Promise<{ success: boolean; from: string }> {
     const found = await loadRequest(requestId);
     if (!found) {
       console.log(`[friend-request] User ${clerkId} attempted to decline request ${requestId} but it was not found`);
@@ -360,11 +364,15 @@ export class RequestsStore {
       } as Record<string, unknown>,
       requestId,
     );
-    return { success: true };
+    return { success: true, from: found.doc.from };
   }
 
-  /** Cancels (deletes) the caller's own pending outgoing request. */
-  async cancelFriendRequest(requestId: string, clerkId: string): Promise<{ success: boolean }> {
+  /** Cancels (deletes) the caller's own pending outgoing request. Returns
+   * the recipient so the route can live-notify them. */
+  async cancelFriendRequest(
+    requestId: string,
+    clerkId: string,
+  ): Promise<{ success: boolean; to: string }> {
     const found = await loadRequest(requestId);
     if (!found) {
       console.log(`[friend-request] User ${clerkId} attempted to cancel request ${requestId} but it was not found`);
@@ -379,7 +387,7 @@ export class RequestsStore {
       throw new RequestError("already-processed", "Request already processed — cannot cancel");
     }
     await friendRequests().destroy(requestId, found.rev);
-    return { success: true };
+    return { success: true, to: found.doc.to };
   }
 
   /** Removes a friendship in both directions, locks the DM chat (read-only,

@@ -5,6 +5,7 @@ import { RequestError } from "../../db/requests.store.js";
 import { usersStore } from "../../db/users.store.js";
 import { chatsStore } from "../../db/chats.store.js";
 import { broadcastSystemMessage } from "../../utils/broadcast.js";
+import { sendFriendRequestPush } from "../../services/push.service.js";
 import { checkActionLimit, limitMessage } from "../../utils/rate-limit.js";
 
 type AuthenticatedRequest = FastifyRequest & {
@@ -168,10 +169,18 @@ export default async function friendRoutes(app: FastifyInstance) {
       try {
         const result = await requestsStore.sendFriendRequest(req.userId!, targetClerkId, message);
         // Live-notify the recipient so their requests list updates.
+        const senderRef = await toUserRef(req.userId!);
         app.broadcastToUser(targetClerkId, {
           type: "friend-request",
           requestId: result.requestId,
-          from: await toUserRef(req.userId!),
+          from: senderRef,
+        });
+        // FCM push for the app-closed/background case (silent no-op without
+        // Firebase config or a registered device token).
+        void sendFriendRequestPush(targetClerkId, {
+          requestId: result.requestId,
+          senderClerkId: req.userId!,
+          senderName: senderRef.username,
         });
         return reply.status(201).send(result);
       } catch (err) {
@@ -236,7 +245,13 @@ export default async function friendRoutes(app: FastifyInstance) {
       const { requestId } = req.params;
 
       try {
-        await requestsStore.declineFriendRequest(requestId, req.userId!);
+        const result = await requestsStore.declineFriendRequest(requestId, req.userId!);
+        // Live-update the original sender: their outgoing tile disappears.
+        app.broadcastToUser(result.from, {
+          type: "friend-request-declined",
+          requestId,
+          from: await toUserRef(req.userId!),
+        });
         return { success: true, message: "Friend request declined" };
       } catch (err) {
         const mapped = requestErrorHttp(err, reply);
@@ -257,7 +272,13 @@ export default async function friendRoutes(app: FastifyInstance) {
       const { requestId } = req.params;
       app.log.info("Cancel requestId:" + requestId);
       try {
-        await requestsStore.cancelFriendRequest(requestId, req.userId!);
+        const result = await requestsStore.cancelFriendRequest(requestId, req.userId!);
+        // Live-update the recipient: their incoming tile disappears.
+        app.broadcastToUser(result.to, {
+          type: "friend-request-cancelled",
+          requestId,
+          from: await toUserRef(req.userId!),
+        });
         return { success: true, message: "Friend request cancelled" };
       } catch (err) {
         const mapped = requestErrorHttp(err, reply);

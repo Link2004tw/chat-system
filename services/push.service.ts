@@ -103,3 +103,46 @@ export async function sendNewMessagePush(input: NewMessagePushInput, recipientCl
     console.error("[push] send failed:", err);
   }
 }
+
+export interface FriendRequestPushInput {
+  requestId: string;
+  senderClerkId: string;
+  senderName: string;
+}
+
+/**
+ * Sends an FCM notification about a new incoming friend request to
+ * [recipientClerkId]. Covers the app-closed/background case; when the app is
+ * open the chat-list `friend-request` WS event handles it (snackbar + live
+ * list update). Silent no-op without Firebase config or a device token.
+ */
+export async function sendFriendRequestPush(
+  recipientClerkId: string,
+  input: FriendRequestPushInput,
+) {
+  const firebaseApp = app();
+  if (!firebaseApp || recipientClerkId === input.senderClerkId) return;
+
+  try {
+    const tokens = await usersStore.getPushTokens([recipientClerkId]);
+    if (tokens.length === 0) return;
+    const response = await getMessaging(firebaseApp).sendEachForMulticast({
+      notification: {
+        title: "Friend request",
+        body: `${input.senderName} sent you a friend request`,
+      },
+      data: {
+        type: "friend-request",
+        requestId: input.requestId,
+      },
+      tokens,
+    });
+    if (response.failureCount > 0) {
+      console.warn(
+        `[push] ${response.failureCount}/${response.successCount + response.failureCount} friend-request sends failed`,
+      );
+    }
+  } catch (err) {
+    console.error("[push] friend-request push failed:", err);
+  }
+}
