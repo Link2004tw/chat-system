@@ -10,7 +10,7 @@ import { messagesStore } from "../db/messages.store.js";
 import { chatsStore } from "../db/chats.store.js";
 import { usersStore } from "../db/users.store.js";
 import { resetCouch } from "../db/couch-util.js";
-import { parseMentions } from "../services/message.service.js";
+import { parseMentions } from "../services/mentions.js";
 
 let failures = 0;
 

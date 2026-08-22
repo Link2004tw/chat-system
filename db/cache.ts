@@ -123,31 +123,6 @@ export async function del(key: string): Promise<void> {
   }
 }
 
-/**
- * Deletes every key matching a glob pattern via SCAN + DEL. Best-effort and
- * **not guaranteed complete** — Redis SCAN can skip keys of a tiny hash table
- * mid-rehash (see the unread SET note below). The unread invalidation paths do
- * NOT use this; they go through the per-chat membership set.
- */
-export async function delPattern(pattern: string): Promise<void> {
-  if (!_healthy || !_client) return;
-  try {
-    const keys: string[] = [];
-    // redis v6 scanIterator yields reply.keys arrays (a SCAN page can be
-    // empty mid-iteration even when more matches exist).
-    for await (const item of _client.scanIterator({ MATCH: pattern, COUNT: 100 })) {
-      if (Array.isArray(item)) keys.push(...item.filter(Boolean));
-      else if (item) keys.push(item);
-    }
-    if (keys.length > 0) await _client.del(keys);
-  } catch (err) {
-    console.warn(
-      `[cache] delPattern failed for ${pattern}:`,
-      err instanceof Error ? err.message : err,
-    );
-  }
-}
-
 // ── Namespaced helpers ───────────────────────────────────────────────────
 
 export async function getUserProfileCached<T>(clerkId: string): Promise<T | undefined> {

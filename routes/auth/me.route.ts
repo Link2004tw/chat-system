@@ -13,7 +13,6 @@ const meRoute: FastifyPluginAsync = async (fastify) => {
       try {
         // Use getAuth directly with the request
         const auth = getAuth(request);
-        console.log("auth", auth);
         // This shouldn't happen since requireAuth checks this,
         // but good to be defensive
         if (!auth.userId) {

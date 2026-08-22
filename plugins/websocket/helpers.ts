@@ -1,3 +1,5 @@
+import { mediaPreviewLabel } from "../../utils/media-preview.js";
+
 // Pure helpers for the per-chat WebSocket plugin (`/ws/chat`): mapping
 // upload errors to user-safe reasons and building chat-list previews.
 
@@ -38,18 +40,7 @@ export function chatListPreview(message: {
     return message.content;
   }
   if (message.caption?.trim()) return message.caption;
-  switch (message.contentType) {
-    case "image":
-      return "📷 Photo";
-    case "video":
-      return "🎬 Video";
-    case "audio":
-      return "🎵 Audio";
-    case "file":
-      return "📎 File";
-    default:
-      return "📎 Attachment";
-  }
+  return mediaPreviewLabel(message.contentType);
 }
 
 /** Raw media URL for chat-list previews (null for text/system). */

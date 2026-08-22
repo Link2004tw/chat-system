@@ -49,9 +49,7 @@ export default async function chatRoutes(app: FastifyInstance) {
       throw app.httpErrors.badRequest("Room description must be at most 300 characters");
     }
 
-    console.log("Creating chat with name:", clerkUserId);
     const me = await getOrCreateUserById(clerkUserId);
-    console.log("Current user:", me);
     const chat = await request.server.chatService.createGroupChat(
       me._id.toString(),
       roomName,
@@ -102,7 +100,6 @@ export default async function chatRoutes(app: FastifyInstance) {
   app.get("/search", async (request) => {
     const clerkUserId = await getCurrentUserId(request);
     const { q } = request.query as { q?: string };
-    console.log("Searching chats with query:", q);
     if (!q || q.trim().length < 2) {
       return [];
     }

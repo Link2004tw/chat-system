@@ -1,10 +1,9 @@
 // CouchDB-backed chat service — cutover (phase 7). Thin delegate over
-// `db/chats.store.ts` and `db/messages.store.ts`. The class API (method
-// names + argument shapes) is unchanged so routes and WS plugins keep
-// working; user references are Clerk IDs now (was Mongo ObjectIds).
+// `db/chats.store.ts`. The class API (method names + argument shapes) is
+// unchanged so routes and WS plugins keep working; user references are
+// Clerk IDs now (was Mongo ObjectIds).
 
 import { chatsStore } from "../db/chats.store.js";
-import { messagesStore } from "../db/messages.store.js";
 import type { ChatView } from "../db/chats.store.js";
 
 export class ChatService {
@@ -44,34 +43,6 @@ export class ChatService {
   }
 
   // -------------------------
-  // Get chat messages with pagination
-  // -------------------------
-  async getChatMessages(chatId: string, limit = 50, before?: string) {
-    return messagesStore.getMessages(chatId, limit, before);
-  }
-
-  // -------------------------
-  // Create a message
-  // -------------------------
-  async createMessage(
-    clerkUserId: string,
-    chatId: string,
-    content: string,
-    contentType: "text" | "image" | "file" | "system" = "text",
-    event?: "join" | "leave" | "kick" | "invite" | "room-update",
-    replyToMessageId?: string,
-  ) {
-    return messagesStore.createMessage({
-      clerkUserId,
-      chatId,
-      content,
-      contentType,
-      ...(event ? { event } : {}),
-      replyToMessageId: replyToMessageId || null,
-    });
-  }
-
-  // -------------------------
   // Get or create DM chat
   // -------------------------
   async getOrCreateDM(userAId: string, userBId: string) {
@@ -82,54 +53,12 @@ export class ChatService {
     return chatsStore.getOrCreateDMIds(userAId, userBId);
   }
 
-  // Get or create multiple DMs for a user with a list of friends
-  async getOrCreateDMs(userId: string, friendIds: string[]): Promise<string[]> {
-    return chatsStore.getOrCreateDMs(userId, friendIds);
-  }
-
   async getChatById(chatId: string) {
     return chatsStore.getChatById(chatId);
   }
 
   isUserInChat(chat: ChatView, userId: string): boolean {
     return chatsStore.isUserInChat(chat, userId);
-  }
-  // -------------------------
-  // Permission helpers
-  // -------------------------
-  isOwner(chat: ChatView, userId: string) {
-    return chatsStore.isOwner(chat, userId);
-  }
-
-  isAdmin(chat: ChatView, userId: string) {
-    return chatsStore.isAdmin(chat, userId);
-  }
-
-  canSendMessage(chat: ChatView, userId: string) {
-    return chatsStore.canSendMessage(chat, userId);
-  }
-
-  // -------------------------
-  // Get chat name by ID
-  // -------------------------
-  async getRoomName(chatId: string, viewerId?: string) {
-    return chatsStore.getRoomName(chatId, viewerId);
-  }
-
-  async getUnreadCountForUser(chatId: string, id: string): Promise<number> {
-    return chatsStore.getUnreadCountForUser(chatId, id);
-  }
-
-  async getUnreadMentionedCountForUser(chatId: string, id: string): Promise<number> {
-    return chatsStore.getUnreadMentionedCountForUser(chatId, id);
-  }
-
-  async makeAsRead(chatId: string, userId: string) {
-    return chatsStore.makeAsRead(chatId, userId);
-  }
-
-  async advanceReadCursor(chatId: string, clerkId: string, messageId: string, createdAt: string) {
-    return chatsStore.advanceReadCursor(chatId, clerkId, messageId, createdAt);
   }
 
   // ── Route-facing helpers (phase 7) ────────────────────────────────────
@@ -187,9 +116,5 @@ export class ChatService {
 
   async destroyChat(chatId: string) {
     return chatsStore.deleteChat(chatId);
-  }
-
-  async sharedRoomCount(a: string, b: string) {
-    return chatsStore.getSharedRoomCount(a, b);
   }
 }

@@ -238,7 +238,6 @@ export default async function friendRoutes(app: FastifyInstance) {
     { preHandler: requireAuthAndAttachUser },
     async (req: FastifyRequest<{ Params: { requestId: string } }>, reply) => {
       const { requestId } = req.params;
-      console.log("=========================================");
       app.log.info("Cancel requestId:" + requestId);
       try {
         await requestsStore.cancelFriendRequest(requestId, req.userId!);

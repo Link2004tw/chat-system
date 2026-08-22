@@ -42,11 +42,6 @@ const COUCH_INDEXES: Record<string, { name: string; fields: string[] }[]> = {
   chat_chatrequests: [{ name: "by-chat-status", fields: ["chatId", "status", "createdAt"] }],
 };
 
-/** Whether `COUCHDB_URL` is configured. */
-export function isCouchConfigured(): boolean {
-  return !!process.env.COUCHDB_URL;
-}
-
 // ── Retry/backoff wrapper ───────────────────────────────────────────────
 // Transient network failures (ngrok TLS drops, socket resets) surface from
 // nano as plain Errors with NO `statusCode`; real HTTP responses always

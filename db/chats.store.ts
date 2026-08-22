@@ -23,6 +23,7 @@ import { ChatDocSchema, MemberDocSchema, isNotFound, parseDoc } from "./schema.j
 import { usersStore } from "./users.store.js";
 import { decryptMessage } from "../utils/encryptHelper.js";
 import { deleteCloudinaryResources } from "../services/cloudinary.service.js";
+import { mediaPreviewLabel } from "../utils/media-preview.js";
 
 export type ChatAccess = "direct" | "private" | "public" | "protected";
 export type ChatSendPolicy = "everyone" | "admins";
@@ -302,11 +303,6 @@ export class ChatsStore {
     return dmKey;
   }
 
-  /** Creates (or returns) a DM for [userId] with each of [friendIds]. */
-  async getOrCreateDMs(userId: string, friendIds: string[]): Promise<string[]> {
-    return Promise.all(friendIds.map((f) => this.getOrCreateDMIds(userId, f)));
-  }
-
   /** Finds a chat by exact name, or null (via the `by-name` Mango index). */
   async getChatByName(name: string): Promise<ChatView | null> {
     const res = await chats().find({
@@ -532,18 +528,7 @@ export class ChatsStore {
 
   /** Short label shown in the chat list for media messages without a caption. */
   mediaPreviewLabel(contentType?: string): string {
-    switch (contentType) {
-      case "image":
-        return "📷 Photo";
-      case "video":
-        return "🎬 Video";
-      case "audio":
-        return "🎵 Audio";
-      case "file":
-        return "📎 File";
-      default:
-        return "📎 Attachment";
-    }
+    return mediaPreviewLabel(contentType);
   }
 
   /** Decrypts a stored message's preview text (mirrors the /chats/all route). */

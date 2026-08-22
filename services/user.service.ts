@@ -35,13 +35,6 @@ export async function getOrCreateUser(fastify: FastifyInstance, clerkUser: any) 
 }
 
 // Optional: Update username or avatar later
-export async function updateUserProfile(
-  clerkId: string,
-  updates: { username?: string; profileImageUrl?: string },
-) {
-  return usersStore.updateUserProfile(clerkId, updates);
-}
-
 export async function getOrCreateUserById(clerkUserId: string) {
   const existing = await usersStore.getUserByClerkId(clerkUserId);
   if (existing) return existing;

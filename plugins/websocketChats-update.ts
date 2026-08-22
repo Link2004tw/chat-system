@@ -99,7 +99,6 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
       }
       fastify.userListClients.get(clerkUserId)!.add(socket);
 
-      console.log(`User ${user.username} connected to chat list updates`);
 
       // Send initial connection confirmation
       socket.send(
@@ -174,7 +173,6 @@ const websocketChatListPlugin: FastifyPluginAsync = async (fastify) => {
             fastify.userListClients.delete(clerkUserId);
           }
         }
-        console.log(`User ${user.username} disconnected from chat list`);
       });
     },
   );
