@@ -272,7 +272,16 @@ export default async function clerkRelayPlugin(app: FastifyInstance) {
 
   app.all<{ Params: { "*": string } }>(
     `${RELAY_PREFIX}*`,
-    { bodyLimit: 10 * 1024 * 1024, onRequest: relayGate },
+    {
+      bodyLimit: 10 * 1024 * 1024,
+      onRequest: relayGate,
+      // Exempt from the coarse global 100 req/min band (@fastify/rate-limit):
+      // the SDK's session-token poll + client refresh + every sign-in step all
+      // flow through here, and a 429 at startup surfaces as a fatal ClerkError
+      // client-side. This route keeps its own gates (path allowlist + JWT
+      // verification) and Clerk's upstream limits still apply.
+      config: { rateLimit: false },
+    },
     async (request, reply) => {
       const wildcard = request.params["*"];
 
