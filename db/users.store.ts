@@ -15,7 +15,7 @@
 import type { DocumentFetchResponse, DocumentGetResponse, MaybeDocument } from "nano";
 import { couch } from "./couch.js";
 import * as cache from "./cache.js";
-import { isConflict } from "./db-util.js";
+import { isConflict, retryOnConflict } from "./db-util.js";
 import type { CouchUserDoc, UsernameClaimDoc } from "./schema.js";
 import { CouchUserSchema, UsernameClaimSchema, isNotFound, parseDoc } from "./schema.js";
 
@@ -288,7 +288,7 @@ export class UsersStore {
 
   /** Read-modify-write on the user doc, retrying on conflict. */
   async retryRmw(clerkId: string, patch: Record<string, unknown>): Promise<CouchUser | null> {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const updated = await retryOnConflict(`user ${clerkId}`, async () => {
       const doc = await users()
         .get(clerkId)
         .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
@@ -297,19 +297,14 @@ export class UsersStore {
         ...parseDoc(CouchUserSchema, doc, USERS, clerkId),
         ...patch,
       } as unknown as MaybeDocument;
-      try {
-        const res = await users().insert(merged, clerkId);
-        return toUser({
-          ...(merged as object),
-          _id: res.id,
-          _rev: res.rev,
-        } as unknown as DocumentGetResponse & CouchUser);
-      } catch (err) {
-        if (!isConflict(err)) throw err;
-        // Conflict → re-read and retry.
-      }
-    }
-    throw new Error(`Could not update user ${clerkId}: too many conflicts`);
+      const res = await users().insert(merged, clerkId);
+      return toUser({
+        ...(merged as object),
+        _id: res.id,
+        _rev: res.rev,
+      } as unknown as DocumentGetResponse & CouchUser);
+    });
+    return updated ?? null;
   }
 
   // ── Push + device keys ────────────────────────────────────────────────

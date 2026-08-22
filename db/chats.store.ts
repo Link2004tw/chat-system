@@ -17,7 +17,7 @@
 import { randomUUID } from "node:crypto";
 import { couch } from "./couch.js";
 import * as cache from "./cache.js";
-import { asRecord, isConflict } from "./db-util.js";
+import { asRecord, isConflict, retryOnConflict } from "./db-util.js";
 import type { ChatDoc, MemberDoc } from "./schema.js";
 import { ChatDocSchema, MemberDocSchema, isNotFound, parseDoc } from "./schema.js";
 import { usersStore } from "./users.store.js";
@@ -782,7 +782,7 @@ export class ChatsStore {
 
   /** RMW on a chat doc: read → patch → PUT with _rev, retrying on conflict. */
   async patchChat(chatId: string, patch: Record<string, unknown>): Promise<ChatView> {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    return retryOnConflict(`chat ${chatId}`, async () => {
       const doc = await chats()
         .get(chatId)
         .catch(() => null);
@@ -791,16 +791,11 @@ export class ChatsStore {
         ...asRecord(doc),
         ...patch,
       } as Record<string, unknown>;
-      try {
-        await chats().insert(merged, chatId);
-        // Invalidate before re-reading so toChatView rebuilds the fresh view.
-        await cache.invalidateChat(chatId);
-        return (await this.toChatView(chatId))!;
-      } catch (err) {
-        if (!isConflict(err)) throw err;
-      }
-    }
-    throw new Error(`Could not update chat ${chatId}: too many conflicts`);
+      await chats().insert(merged, chatId);
+      // Invalidate before re-reading so toChatView rebuilds the fresh view.
+      await cache.invalidateChat(chatId);
+      return (await this.toChatView(chatId))!;
+    }) as Promise<ChatView>;
   }
 
   /** Renames a chat (admin only). Returns the updated view. */

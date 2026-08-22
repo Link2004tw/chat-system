@@ -18,7 +18,7 @@
 import { randomUUID } from "node:crypto";
 import { couch } from "./couch.js";
 import * as cache from "./cache.js";
-import { asRecord, isConflict } from "./db-util.js";
+import { asRecord, isConflict, retryOnConflict } from "./db-util.js";
 import type { MessageDoc } from "./schema.js";
 import { ChatDocSchema, MessageDocSchema, isNotFound, parseDoc } from "./schema.js";
 import { usersStore } from "./users.store.js";
@@ -628,26 +628,32 @@ export class MessagesStore {
   /** Updates chat.lastMessage / lastMessageAt / updatedAt (RMW, best-effort). */
   async bumpChatLastMessage(chatId: string, messageId: string, createdAt: string): Promise<void> {
     const chatsDb = couch().db.use("chat_chats");
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const chatDoc = await chatsDb
-        .get(chatId)
-        .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
-      if (!chatDoc) return; // chat gone — nothing to bump
-      const merged = {
-        ...parseDoc(ChatDocSchema, chatDoc, "chat_chats", chatId),
-        lastMessage: messageId,
-        lastMessageAt: createdAt,
-        updatedAt: createdAt,
-      };
-      try {
-        await chatsDb.insert(merged as Record<string, unknown>, chatId);
-        // chat.lastMessage/lastMessageAt/updatedAt changed → stale ChatView.
-        await cache.invalidateChat(chatId);
-        return;
-      } catch (err) {
-        if (!isConflict(err)) return; // non-conflict failure → skip bump
-      }
-    }
+    await retryOnConflict(
+      `chat ${chatId} lastMessage bump`,
+      async () => {
+        const chatDoc = await chatsDb
+          .get(chatId)
+          .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
+        if (!chatDoc) return; // chat gone — nothing to bump
+        const merged = {
+          ...parseDoc(ChatDocSchema, chatDoc, "chat_chats", chatId),
+          lastMessage: messageId,
+          lastMessageAt: createdAt,
+          updatedAt: createdAt,
+        };
+        try {
+          await chatsDb.insert(merged as Record<string, unknown>, chatId);
+          // chat.lastMessage/lastMessageAt/updatedAt changed → stale ChatView.
+          await cache.invalidateChat(chatId);
+        } catch (err) {
+          if (!isConflict(err)) return; // non-conflict failure → skip bump
+          throw err; // conflict → retry
+        }
+      },
+      // The two-step write is non-fatal — the soft-delete path repairs
+      // lastMessage, and the list refreshes on read.
+      true,
+    );
   }
 
   /** Read-modify-write on a message doc with conflict retry. */
@@ -655,21 +661,16 @@ export class MessagesStore {
     messageId: string,
     mutate: (doc: MessageDoc) => Record<string, unknown>,
   ): Promise<MessageDoc> {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    return retryOnConflict(`message ${messageId}`, async () => {
       const doc = await messageDocById(messageId);
       if (!doc) throw new Error("Message not found");
       const merged = {
         ...asRecord(await messages().get(messageId)),
         ...mutate(doc),
       };
-      try {
-        await messages().insert(merged as Record<string, unknown>, messageId);
-        return messageFromDoc(merged);
-      } catch (err) {
-        if (!isConflict(err)) throw err;
-      }
-    }
-    throw new Error(`Could not update message ${messageId}: too many conflicts`);
+      await messages().insert(merged as Record<string, unknown>, messageId);
+      return messageFromDoc(merged);
+    }) as Promise<MessageDoc>;
   }
 
   /** Re-encrypts a message's content (text) or caption (media). Author only. */

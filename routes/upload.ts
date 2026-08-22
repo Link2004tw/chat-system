@@ -2,29 +2,7 @@
 
 import type { FastifyInstance } from "fastify";
 import cloudinary from "../lib/cloudinary.js";
-import { fileTypeFromBuffer } from "file-type";
-
-// Content types the app may host, mapped to the Cloudinary resource_type.
-// Anything else (HTML, SVG, executables, unidentifiable blobs) is rejected —
-// prevents stored-XSS via the CDN and arbitrary-content hosting. Audio is
-// stored as `video` for streamable playback, matching the WebSocket upload
-// path.
-const ALLOWED_CONTENT_TYPES = new Map<string, "image" | "video" | "raw">([
-  ["image/jpeg", "image"],
-  ["image/png", "image"],
-  ["image/webp", "image"],
-  ["image/gif", "image"],
-  ["video/mp4", "video"],
-  ["video/webm", "video"],
-  ["video/quicktime", "video"],
-  ["audio/mpeg", "video"],
-  ["audio/ogg", "video"],
-  ["audio/wav", "video"],
-  ["audio/mp4", "video"],
-  ["application/pdf", "raw"],
-  ["application/zip", "raw"],
-  ["application/x-tar", "raw"],
-]);
+import { detectAllowedType } from "../lib/media-types.js";
 
 export async function uploadRoutes(fastify: FastifyInstance) {
   fastify.post<{
@@ -59,15 +37,15 @@ export async function uploadRoutes(fastify: FastifyInstance) {
         }
 
         // Detect the real type from content bytes — never trust the
-        // client-declared MIME type.
-        const detected = await fileTypeFromBuffer(buffer);
-        const resourceType = detected ? ALLOWED_CONTENT_TYPES.get(detected.mime) : undefined;
-        if (!detected || !resourceType) {
+        // client-declared MIME type (same guard as the WS upload path).
+        const mediaType = await detectAllowedType(buffer);
+        if (!mediaType) {
           return reply.code(415).send({
             success: false,
             error: "File type not allowed",
           });
         }
+        const resourceType = mediaType.resourceType;
 
         // Unpredictable public_id (no overwrite) prevents collisions and
         // clobbering other uploads.
@@ -94,7 +72,7 @@ export async function uploadRoutes(fastify: FastifyInstance) {
           url: uploadResult.secure_url,
           public_id: uploadResult.public_id,
           fileName: data.filename,
-          mimeType: detected.mime,
+          mimeType: mediaType.mime,
           size: buffer.length,
         });
       } catch (err: any) {

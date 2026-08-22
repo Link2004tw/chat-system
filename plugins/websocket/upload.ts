@@ -6,6 +6,7 @@ import type { FastifyInstance } from "fastify";
 import type { WebSocket } from "ws";
 
 import { uploadToCloudinary } from "../../services/cloudinary.service.js";
+import { detectAllowedType, contentTypeForMime } from "../../lib/media-types.js";
 import { chatsStore } from "../../db/chats.store.js";
 import type { ChatView } from "../../db/chats.store.js";
 import { messagesStore } from "../../db/messages.store.js";
@@ -172,16 +173,26 @@ export class SocketUploadManager {
       if (fullBuffer.length > pendingFile.size) {
         throw new Error("Received more bytes than declared");
       }
+
+      // Detect the real type from content bytes — never trust the
+      // client-declared MIME. Same allowlist as the REST /upload route, so
+      // arbitrary content (HTML/SVG/executables) can't be hosted through
+      // either path.
+      const mediaType = await detectAllowedType(fullBuffer);
+      if (!mediaType) {
+        socket.send(
+          JSON.stringify({
+            type: "error",
+            text: "Upload failed: file type not allowed",
+          }),
+        );
+        this.pendingFile = null;
+        return;
+      }
       const { url, public_id } = await uploadToCloudinary(fullBuffer, {
         folder: `chats/${chatId}`,
         public_id: `${Date.now()}-${pendingFile.name.replace(/[^a-z0-9]/gi, "-")}`,
-        resource_type: pendingFile.mime.startsWith("image/")
-          ? "image"
-          : pendingFile.mime.startsWith("audio/")
-            ? "video" // audio uploads use resource_type video for streamable playback
-            : pendingFile.mime.startsWith("video/")
-              ? "video"
-              : "raw",
+        resource_type: mediaType.resourceType,
       });
 
       console.log("File uploaded:", { chatId, url, public_id });
@@ -189,15 +200,9 @@ export class SocketUploadManager {
         content: url,
         chatId,
         clerkUserId,
-        contentType: pendingFile.mime.startsWith("image/")
-          ? "image"
-          : pendingFile.mime.startsWith("audio/")
-            ? "audio"
-            : pendingFile.mime.startsWith("video/")
-              ? "video"
-              : "file",
+        contentType: contentTypeForMime(mediaType.mime),
         fileName: pendingFile.name,
-        mimeType: pendingFile.mime,
+        mimeType: mediaType.mime,
         replyToMessageId: pendingFile.replyTo,
         fileSize: pendingFile.receivedBytes,
         cloudinaryPublicId: public_id,
