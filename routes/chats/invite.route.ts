@@ -4,6 +4,7 @@ import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
 import { chatsStore } from "../../db/chats.store.js";
 import { messagesStore } from "../../db/messages.store.js";
+import { usersStore } from "../../db/users.store.js";
 
 /**
  * Builds the shareable link string for an invite [code]. When
@@ -101,6 +102,12 @@ export default async function inviteRoutes(app: FastifyInstance) {
     const exists = chat.participants.some((p) => p.user.userId === user.userId);
     if (exists) {
       return reply.send({ chatId: chat._id, alreadyMember: true });
+    }
+
+    // Reject if the room creator has blocked the joiner.
+    const blocked = await usersStore.isBlocked(chat.createdBy, user.userId);
+    if (blocked) {
+      return reply.code(403).send({ message: "You cannot join this room" });
     }
 
     await chatsStore.addMember(chat._id, user.userId, "member");

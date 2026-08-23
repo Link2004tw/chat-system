@@ -51,6 +51,11 @@ export default async function userRoutes(app: FastifyInstance) {
         const users: any[] = [];
         for (const user of found) {
           if (user.userId === me.userId) continue; // never return self
+          // Skip blocked or blocking users entirely.
+          const blocked = await usersStore.isBlocked(me.userId, user.userId);
+          if (blocked) continue;
+          const iAmBlocked = await usersStore.isBlocked(user.userId, me.userId);
+          if (iAmBlocked) continue;
           const result: any = { ...user };
           const weAreFriends = me.friends.includes(user.userId);
           if (weAreFriends) {

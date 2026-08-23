@@ -126,6 +126,11 @@ export async function notifyNewMessage(
   broadcastToChat(chat._id, payload);
 
   const participantClerkIds = chat.participants.map((p) => p.user.userId);
+  // Self-muted users should not receive push notifications for this chat.
+  const pushClerkIds = participantClerkIds.filter((id) => {
+    const p = chat.participants.find((pp) => pp.user.userId === id);
+    return !p?.mutedByUser;
+  });
   void sendNewMessagePush(
     {
       chatId: chat._id,
@@ -133,9 +138,9 @@ export async function notifyNewMessage(
       senderClerkId: author?.userId ?? "",
       senderName: author?.username ?? "",
       content: chatListPreview(created),
-      mentionedClerkIds: mentionAll ? participantClerkIds : mentions.map((m) => m.userId),
+      mentionedClerkIds: mentionAll ? pushClerkIds : mentions.map((m) => m.userId),
     },
-    participantClerkIds,
+    pushClerkIds,
   );
 
   for (const participant of chat.participants) {

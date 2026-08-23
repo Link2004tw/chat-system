@@ -615,3 +615,58 @@ Decisions (confirmed):
 - `routes/user/friends.route.ts` `DELETE /:friendClerkId`: `friend-removed` ChatList event (clerkId + username) → removed user; live room frame + room-update (`canSendMessages: admins`) → both; chat-list `new-message` preview → each participant.
 - `plugins/websocket/types.ts`: `ChatMessageBroadcast.event` includes `"friend-removed"`; `types/fastify.d.ts` adds `FriendRemovedNotification`.
 - Smoke test: DM locked after removal, system message present, re-friend resets policy. `tsc --noEmit` clean.
+
+## Phase 16 — Admin mute/unmute (group moderation)
+Decisions (confirmed):
+- Discord-style durations: **8 hours / 1 week / forever** (forever = far-future
+  sentinel timestamp on `mutedUntil`, so no schema change).
+- Enforcement already exists everywhere (`sendMessageDeniedReasonLive` →
+  "You're muted in this chat"); this phase only adds the write path + UX.
+- Mute/unmute posts a system message row (`event: "mute"` / `"unmute"` — add
+  to the `MessageEvent` enum in `db/schema.ts`) via the kick broadcast
+  pattern, so open rooms see who muted whom.
+
+| # | Title | Description | Priority | Difficulty |
+|---|-------|-------------|----------|------------|
+| 1 | `setMemberMuted` store method | `db/chats.store.ts`: patch the member doc's `mutedUntil` + invalidate the ChatView cache so every send gate sees it immediately | High | Easy |
+| 2 | Mute routes | `routes/chats/chatId.route.ts`: `PUT /chats/:chatId/members/:userId/mute` body `{ duration: "8h" \| "1w" \| "forever" }` and `DELETE …/mute` — admin-only, DMs rejected (reuse `validateChatAndAdmin`); system message + `broadcastSystemMessage`; room-update to members | High | Medium |
+| 3 | Flutter mute UI | `room_details_screen.dart`: per-member "Mute…" action → duration sheet (8 hours / 1 week / Forever), "Unmute"; 🔇 badge + "until …" in the participants list | High | Medium |
+| 4 | Web mute UI | `chat-demo` SettingsSheets member list: same actions mirroring kick UI | Medium | Easy |
+| 5 | Muted-user input state | Clients disable the input for a self-muted member with "You're muted until X" (policy from room info); backend already denies sends | Medium | Easy |
+| 6 | Smoke test + tsc | `scripts/smoke-mute.ts`: set/expire/idempotency/enforcement via `sendMessageDeniedReasonLive`; tsc clean (throwaway CouchDB — `resetCouch()`!) | High | Medium |
+
+## Phase 17 — Self-mute ("mute this conversation")
+Decisions (confirmed):
+- State lives **on the backend** (member doc field `mutedByUser: boolean`,
+  default false — survives reinstalls, syncs across devices, and lets the FCM
+  fan-out skip muted chats server-side).
+- Applies to DMs and groups alike; suppresses push notifications only (the
+  chat list keeps its unread counts — revisit badges later if wanted).
+
+| # | Title | Description | Priority | Difficulty |
+|---|-------|-------------|----------|------------|
+| 1 | Schema + ChatView | `db/schema.ts` `MemberSchema.mutedByUser` (default false); surface on the ChatView participant view | High | Easy |
+| 2 | Toggle route | `PUT /chats/:chatId/mute-me` / `DELETE …` — any member, any access type; `room-update { mutedByUser }` broadcast to **self** only | High | Easy |
+| 3 | Push filtering | `services/push.service.ts`: skip recipients whose membership has `mutedByUser` (member lookup added to the fan-out) | High | Medium |
+| 4 | Flutter bell toggle | Chat AppBar bell action reflecting state from room info; optimistic flip + snackbar | High | Easy |
+| 5 | Web bell toggle | `ChatHeader.jsx` same toggle calling the route | Medium | Easy |
+| 6 | Tests + tsc | Extend `smoke-mute.ts` (toggle + push-skip data shape); tsc clean | High | Easy |
+
+## Phase 18 — Blocking surfacing + gating hardening
+Decisions:
+- Backend enforcement is complete (spec §14); this phase is about exposing it
+  and closing the three ungated entry points found in the audit.
+- Blocked party still gets no dedicated event today (DM policy flip only);
+  keep as-is unless the silent lock proves confusing.
+
+| # | Title | Description | Priority | Difficulty |
+|---|-------|-------------|----------|------------|
+| 1 | Web block UI | `chat-demo`: block/unblock button on user profile pages + DM header menu; simple blocked-users list section (endpoints already exist) | High | Medium |
+| 2 | Flutter blocked-list screen | `BlockedUsersScreen` (list + unblock off existing `user_repository.getBlocked()`), reachable from Profile | High | Easy |
+| 3 | Flutter block entry points | Block action on user-search results + friends-list row menus (currently only inside DM details) | Medium | Easy |
+| 4 | Search filtering | `/api/user/search` + `/friends/search`: filter out users I blocked and users who blocked me (no profile leak via rows) | Medium | Easy |
+| 5 | Join gating | Reject join requests + public/invite-link joins when the room **owner** has blocked the requester (`isBlocked` checks in requests.store.createJoinRequest + invite.route join paths) | Medium | Easy |
+| 6 | Smoke tests + tsc | Extend `smoke-blocks.ts` (search filtering + join gating); tsc clean | High | Medium |
+
+Web client work in Phases 16–18 lands in `chat-demo/` (no tasks.md there —
+tracked here until one exists).

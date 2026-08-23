@@ -39,6 +39,7 @@ export interface ChatParticipantView {
   };
   role: MemberRole;
   mutedUntil: string | null;
+  mutedByUser: boolean;
   lastReadMessage: string | null;
   lastReadAt: string | null;
 }
@@ -126,6 +127,7 @@ export class ChatsStore {
         },
         role: m.role,
         mutedUntil: m.mutedUntil,
+        mutedByUser: m.mutedByUser ?? false,
         lastReadMessage: m.lastReadMessage,
         lastReadAt: m.lastReadAt,
       });
@@ -867,6 +869,58 @@ export class ChatsStore {
       name,
       updatedAt: new Date().toISOString(),
     });
+  }
+
+  /**
+   * Sets (or clears) an admin-imposed mute on a member. `mutedUntil: null`
+   * clears the mute. Invalidates the ChatView so every send gate
+   * (`sendMessageDeniedReason`'s `mutedUntil` check) sees it immediately.
+   * Returns the new `mutedUntil`.
+   */
+  async setMemberMuted(
+    chatId: string,
+    clerkUserId: string,
+    mutedUntil: string | null,
+  ): Promise<string | null> {
+    const memberId = `${chatId}:${clerkUserId}`;
+    const doc = await members()
+      .get(memberId)
+      .catch(() => null);
+    if (!doc) throw new Error("Member not found");
+    await members().insert(
+      {
+        ...asRecord(doc),
+        mutedUntil,
+      } as Record<string, unknown>,
+      memberId,
+    );
+    await cache.invalidateChat(chatId);
+    return mutedUntil;
+  }
+
+  /**
+   * Flips the per-user self-mute flag (`mutedByUser`) on a member doc.
+   * Returns the new boolean value. Invalidates the ChatView cache.
+   */
+  async setMutedByUser(
+    chatId: string,
+    clerkUserId: string,
+    muted: boolean,
+  ): Promise<boolean> {
+    const memberId = `${chatId}:${clerkUserId}`;
+    const doc = await members()
+      .get(memberId)
+      .catch(() => null);
+    if (!doc) throw new Error("Member not found");
+    await members().insert(
+      {
+        ...asRecord(doc),
+        mutedByUser: muted,
+      } as Record<string, unknown>,
+      memberId,
+    );
+    await cache.invalidateChat(chatId);
+    return muted;
   }
 
   /** Updates access + optional invite code (admin only). */

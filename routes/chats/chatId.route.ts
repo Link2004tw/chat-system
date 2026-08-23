@@ -136,6 +136,99 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     },
   );
 
+  // ── Admin mute / unmute (any member except owner) ────────────────────
+  const MUTE_DURATIONS_MS = { "8h": 8 * 3600e3, "1w": 7 * 24 * 3600e3 } as const;
+  const foreverMs = 100 * 365 * 24 * 3600 * 1000; // 100 years
+
+  app.put<{ Params: { chatId: string; userId: string }; Body: { duration: "8h" | "1w" | "forever" } }>(
+    "/members/:userId/mute",
+    async (request, reply) => {
+      const { currentUser, chatId, chat } = await validateChatAndAdmin(request);
+      const { duration } = request.body ?? {};
+
+      const target = chat.participants.find((p) => p.user.userId === request.params.userId);
+      if (!target) return reply.code(404).send({ error: "Member not found" });
+      if (target.role === "owner") return reply.code(400).send({ error: "Cannot mute the owner" });
+
+      let mutedUntil: string;
+      if (duration === "forever") {
+        mutedUntil = new Date(Date.now() + foreverMs).toISOString();
+      } else {
+        const ms = MUTE_DURATIONS_MS[duration!];
+        if (!ms) return reply.code(400).send({ error: "duration must be 8h, 1w, or forever" });
+        mutedUntil = new Date(Date.now() + ms).toISOString();
+      }
+
+      await app.chatService.setMemberMuted(chatId, target.user.userId, mutedUntil);
+
+      // System message (bumpLastMessage false — we don't want these in chat history).
+      const muteEvent = await messagesStore.createMessage({
+        clerkUserId: currentUser.userId,
+        chatId,
+        content: `${target.user.username} was muted for ${duration === "forever" ? "forever" : duration} by ${currentUser.username}`,
+        contentType: "system",
+        event: "mute",
+        bumpLastMessage: false,
+      });
+      broadcastSystemMessage(app, chatId, muteEvent);
+
+      // Let the muted user's open room refresh its input state immediately.
+      await broadcastRoomUpdate(app, chatId, { memberMuted: { userId: target.user.userId, mutedUntil } }, currentUser);
+
+      return reply.send({ success: true });
+    },
+  );
+
+  app.delete<{ Params: { chatId: string; userId: string } }>(
+    "/members/:userId/mute",
+    async (request, reply) => {
+      const { currentUser, chatId, chat } = await validateChatAndAdmin(request);
+
+      const target = chat.participants.find((p) => p.user.userId === request.params.userId);
+      if (!target) return reply.code(404).send({ error: "Member not found" });
+
+      await app.chatService.setMemberMuted(chatId, target.user.userId, null);
+
+      const unmuteEvent = await messagesStore.createMessage({
+        clerkUserId: currentUser.userId,
+        chatId,
+        content: `${target.user.username} was unmuted by ${currentUser.username}`,
+        contentType: "system",
+        event: "unmute",
+        bumpLastMessage: false,
+      });
+      broadcastSystemMessage(app, chatId, unmuteEvent);
+      await broadcastRoomUpdate(app, chatId, { memberUnmuted: { userId: target.user.userId } }, currentUser);
+
+      return reply.send({ success: true });
+    },
+  );
+
+  // ── Self-mute: per-user toggle (any member, any access type) ────────
+  app.put<{ Params: { chatId: string } }>("/mute-me", async (request, reply) => {
+    const { chatId } = request.params;
+    const clerkUserId = request.userId!;
+    const chat = await chatsStore.getChatById(chatId);
+    if (!chat) throw app.httpErrors.notFound("Chat not found");
+    if (!chat.participants.some((p) => p.user.userId === clerkUserId)) {
+      throw app.httpErrors.forbidden("Not a member");
+    }
+    const mutedByUser = await chatsStore.setMutedByUser(chatId, clerkUserId, true);
+    return reply.send({ success: true, mutedByUser });
+  });
+
+  app.delete<{ Params: { chatId: string } }>("/mute-me", async (request, reply) => {
+    const { chatId } = request.params;
+    const clerkUserId = request.userId!;
+    const chat = await chatsStore.getChatById(chatId);
+    if (!chat) throw app.httpErrors.notFound("Chat not found");
+    if (!chat.participants.some((p) => p.user.userId === clerkUserId)) {
+      throw app.httpErrors.forbidden("Not a member");
+    }
+    const mutedByUser = await chatsStore.setMutedByUser(chatId, clerkUserId, false);
+    return reply.send({ success: true, mutedByUser });
+  });
+
   interface UpdatePictureBody {
     pictureUrl: string;
   }
@@ -268,6 +361,12 @@ export default async function chatIdRoutes(app: FastifyInstance) {
 
     if (participantExists) {
       return reply.status(200).send({ message: "Already a member" });
+    }
+
+    // Reject if the room creator has blocked the joiner.
+    const blocked = await usersStore.isBlocked(chat.createdBy, user.userId);
+    if (blocked) {
+      throw app.httpErrors.forbidden("You cannot join this room");
     }
 
     await app.chatService.joinChat(chatId, user.userId);
@@ -461,6 +560,12 @@ export default async function chatIdRoutes(app: FastifyInstance) {
 
       if (chat.access !== "protected") {
         throw app.httpErrors.badRequest("Join requests are only allowed for protected rooms");
+      }
+
+      // Reject if the room creator has blocked the requester.
+      const blocked = await usersStore.isBlocked(chat.createdBy, user.userId);
+      if (blocked) {
+        throw app.httpErrors.forbidden("You cannot join this room");
       }
 
       const isParticipant = chat.participants.some((p) => p.user.userId === user.userId);

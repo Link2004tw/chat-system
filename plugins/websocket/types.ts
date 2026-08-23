@@ -14,7 +14,7 @@ export interface ChatMessageBroadcast {
   pendingId?: string | undefined;
   content: string;
   contentType: "text" | "image" | "file" | "video" | "audio" | "system";
-  event?: "join" | "leave" | "kick" | "invite" | "room-update" | "friend-removed";
+  event?: "join" | "leave" | "kick" | "invite" | "room-update" | "friend-removed" | "mute" | "unmute";
   author: {
     _id: string;
     username: string;

@@ -33,7 +33,9 @@ export type MessageEvent =
   | "kick"
   | "invite"
   | "room-update"
-  | "friend-removed";
+  | "friend-removed"
+  | "mute"
+  | "unmute";
 
 /** A message as returned to clients (mirrors the populated Mongo JSON). */
 export interface MessageView {
