@@ -48,12 +48,21 @@ async function main() {
   if (unmuted) throw new Error("unmuted should be allowed, got: " + unmuted);
   console.log("✓ unmuted → allowed");
 
-  // ── Self-mute round-trip ──
+  // ── Self-mute round-trip + ChatView data shape ──
   const smBefore = await chatsStore.setMutedByUser(chatId, B, true);
   if (smBefore !== true) throw new Error("setMutedByUser true failed");
+  const viewMuted = await chatsStore.getChatById(chatId);
+  const bParticipant = viewMuted?.participants.find((p) => p.user.userId === B);
+  if (!bParticipant) throw new Error("B not found in participants");
+  if (bParticipant.mutedByUser !== true) throw new Error("ChatView mutedByUser should be true");
+  console.log("✓ self-mute true → ChatView reflects mutedByUser=true");
+
   const smAfter = await chatsStore.setMutedByUser(chatId, B, false);
   if (smAfter !== false) throw new Error("setMutedByUser false failed");
-  console.log("✓ self-mute round-trip OK");
+  const viewUnmuted = await chatsStore.getChatById(chatId);
+  const bAfter = viewUnmuted?.participants.find((p) => p.user.userId === B);
+  if (bAfter?.mutedByUser !== false) throw new Error("ChatView mutedByUser should be false");
+  console.log("✓ self-mute false → ChatView reflects mutedByUser=false");
 
   // ── Mute Carol then unmute ──
   await chatsStore.setMemberMuted(chatId, C, new Date(Date.now() + 8 * 3600e3).toISOString());

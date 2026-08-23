@@ -205,6 +205,9 @@ export default async function chatIdRoutes(app: FastifyInstance) {
   );
 
   // ── Self-mute: per-user toggle (any member, any access type) ────────
+  // Broadcasts `room-update { mutedByUser }` to SELF only so other open
+  // clients on the same account refresh the input state. Other room members
+  // are unaffected — self-mute suppresses push only.
   app.put<{ Params: { chatId: string } }>("/mute-me", async (request, reply) => {
     const { chatId } = request.params;
     const clerkUserId = request.userId!;
@@ -214,6 +217,11 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       throw app.httpErrors.forbidden("Not a member");
     }
     const mutedByUser = await chatsStore.setMutedByUser(chatId, clerkUserId, true);
+    app.broadcastToUser(clerkUserId, {
+      type: "room-update",
+      chatId,
+      updates: { mutedByUser },
+    });
     return reply.send({ success: true, mutedByUser });
   });
 
@@ -226,6 +234,11 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       throw app.httpErrors.forbidden("Not a member");
     }
     const mutedByUser = await chatsStore.setMutedByUser(chatId, clerkUserId, false);
+    app.broadcastToUser(clerkUserId, {
+      type: "room-update",
+      chatId,
+      updates: { mutedByUser },
+    });
     return reply.send({ success: true, mutedByUser });
   });
 

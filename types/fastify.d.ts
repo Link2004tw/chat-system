@@ -124,7 +124,11 @@ interface RoomUpdate {
     access?: "direct" | "private" | "public" | "protected";
     canSendMessages?: "everyone" | "admins";
     inviteCode?: string;
+    pictureUrl?: string;
+    mutedByUser?: boolean;
     roleChanged?: { userId: string; role: "admin" | "member" };
+    memberMuted?: { userId: string; mutedUntil: string };
+    memberUnmuted?: { userId: string };
   };
 }
 

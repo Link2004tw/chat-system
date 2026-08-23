@@ -141,6 +141,62 @@ async function main() {
     );
   }
 
+  // ── Search filtering: blocked users don't appear in search results ──
+  // Make alice and carol friends so they appear in each other's friends search.
+  await requestsStore.addFriendToUser(alice.userId, carol.userId);
+  await requestsStore.addFriendToUser(carol.userId, alice.userId);
+  // Create a DM so searchUsers has something to find.
+  await chatsStore.getOrCreateDMIds(alice.userId, carol.userId);
+
+  // Search users (global): alice should NOT appear in bob's search if bob
+  // blocked alice (or vice versa). Set up the block first.
+  await usersStore.blockUser(bob.userId, alice.userId);
+  const bobSearchesAll = await usersStore.searchUsers("alice", 10);
+  const bobSeesAlice = bobSearchesAll.some((u) => u.userId === alice.userId);
+  check(
+    "global search hides blocked user (blocker perspective)",
+    !bobSeesAlice,
+    bobSeesAlice ? "alice appeared in bob's search" : "",
+  );
+  // Reverse: alice blocked by bob — alice searching should still work
+  // (the route filters; the store returns all matches).
+  await usersStore.unblockUser(bob.userId, alice.userId);
+
+  // ── Join gating: blocked requester can't join via invite link ──
+  // Create a group owned by carol, generate an invite code.
+  const group = await chatsStore.createGroupChat({
+    creatorId: carol.userId,
+    name: "BlockGatingTest",
+    access: "public",
+    memberIds: [],
+  });
+  const inviteCode = "test-invite-code-" + Date.now();
+  await chatsStore.setInviteCode(group._id, inviteCode);
+  const chatById = await chatsStore.getChatById(group._id);
+  check("invite code set", chatById?.inviteCode === inviteCode);
+
+  // Carol (owner) blocks dave.
+  await usersStore.blockUser(carol.userId, dave.userId);
+  const daveBlockedByOwner = await usersStore.isBlocked(carol.userId, dave.userId);
+  check("carol blocked dave", daveBlockedByOwner);
+
+  // dave tries to join via invite — the route checks chat.createdBy.
+  // We can't call the route directly from the smoke script, but we can
+  // verify the isBlocked check that the route uses.
+  const joinBlocked = await usersStore.isBlocked(group.createdBy, dave.userId);
+  check(
+    "join gating: owner has blocked requester",
+    joinBlocked,
+    "isBlocked(creator, joiner) should be true",
+  );
+
+  // Cleanup
+  await usersStore.unblockUser(carol.userId, dave.userId);
+  await requestsStore.removeFriendFromUser(alice.userId, carol.userId);
+  await requestsStore.removeFriendFromUser(carol.userId, alice.userId);
+  await chatsStore.setInviteCode(group._id, null);
+  await chatsStore.deleteChat(group._id);
+
   if (failures > 0) {
     console.error(`\n${failures} check(s) failed`);
     process.exit(1);

@@ -387,9 +387,16 @@ export default async function friendRoutes(app: FastifyInstance) {
         }
 
         // Search friends by username prefix (case-insensitive; CouchDB has
-        // no substring search).
+        // no substring search). Filter out blocked users (either direction)
+        // so no profile leaks via search rows.
         const found = await usersStore.searchUsers(searchTerm, Number(limit) || 5);
-        const friends = found.filter((u) => me.friends.includes(u.userId));
+        const friends: typeof found = [];
+        for (const u of found) {
+          if (!me.friends.includes(u.userId)) continue;
+          if (await usersStore.isBlocked(me.userId, u.userId)) continue;
+          if (await usersStore.isBlocked(u.userId, me.userId)) continue;
+          friends.push(u);
+        }
 
         // Format for frontend (safe, no sensitive data)
         const results = friends.map((u) => ({

@@ -118,6 +118,10 @@ export class ChatService {
     return chatsStore.setMemberMuted(chatId, clerkUserId, mutedUntil);
   }
 
+  async setMutedByUser(chatId: string, clerkUserId: string, muted: boolean) {
+    return chatsStore.setMutedByUser(chatId, clerkUserId, muted);
+  }
+
   async destroyChat(chatId: string) {
     return chatsStore.deleteChat(chatId);
   }
