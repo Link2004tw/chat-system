@@ -113,14 +113,16 @@ export default async function userRoutes(app: FastifyInstance) {
     }
   });
 
-  // POST /user/public-key — register the caller's device RSA public key for
-  // the encrypted per-chat dictionary. The private half never leaves the
-  // device. Passing `version` lets the server reject out-of-order writes and
-  // lets peers detect stale key wraps.
+  // POST /user/public-key — register the caller's device public key for the
+  // encrypted per-chat dictionary. The private half never leaves the device.
+  // With a `deviceId` the key is stored in that device's own slot (so one
+  // device registering never stales another's wraps); without it, the legacy
+  // single user-level key is updated.
   app.post("/public-key", { preHandler: requireAuthAndAttachUser }, async (request, reply) => {
     try {
-      const { encPublicKey } = (request.body ?? {}) as {
+      const { encPublicKey, deviceId } = (request.body ?? {}) as {
         encPublicKey?: string;
+        deviceId?: string;
       };
       if (typeof encPublicKey !== "string" || !encPublicKey.trim()) {
         return reply.code(400).send({ error: "encPublicKey is required" });
@@ -128,28 +130,42 @@ export default async function userRoutes(app: FastifyInstance) {
       if (encPublicKey.length > 4096) {
         return reply.code(400).send({ error: "encPublicKey too large" });
       }
+      if (deviceId !== undefined && (typeof deviceId !== "string" || !deviceId.trim())) {
+        return reply.code(400).send({ error: "Invalid deviceId" });
+      }
       const userId = (request as AuthenticatedRequest).userId;
       await getOrCreateMe(userId);
-      const version = await usersStore.registerEncPublicKey(userId, encPublicKey);
+      const version =
+        typeof deviceId === "string"
+          ? await usersStore.registerDeviceKey(userId, deviceId, encPublicKey)
+          : await usersStore.registerEncPublicKey(userId, encPublicKey);
       return {
         success: true,
         version,
+        ...(typeof deviceId === "string" ? { deviceId } : {}),
       };
     } catch (err) {
       request.log.error(err);
-      return reply.code(500).send({ error: "Failed to register public key" });
+      const message = err instanceof Error && err.message === "Invalid deviceId"
+        ? err.message
+        : "Failed to register public key";
+      return reply.code(message === "Invalid deviceId" ? 400 : 500).send({ error: message });
     }
   });
 
-  // GET /user/public-key — read the caller's registered device public key
-  // (used by peers to wrap the shared chat key for you).
+  // GET /user/public-key — read the caller's registered device keys (peers
+  // wrap the shared chat key for each of them). `devices` carries every
+  // registered slot; the flat fields mirror the legacy single key for older
+  // clients.
   app.get("/public-key", { preHandler: requireAuthAndAttachUser }, async (request, reply) => {
     try {
       const userId = (request as AuthenticatedRequest).userId;
       const me = await getOrCreateMe(userId);
+      const devices = await usersStore.getUserDevices(userId);
       return {
         encPublicKey: me.encPublicKey || "",
         version: me.encPublicKeyVersion || 0,
+        devices,
       };
     } catch (err) {
       request.log.error(err);

@@ -71,6 +71,7 @@ function toUser(doc: unknown): CouchUser {
     deviceToken: d.deviceToken,
     encPublicKey: d.encPublicKey,
     encPublicKeyVersion: d.encPublicKeyVersion,
+    deviceKeys: d.deviceKeys,
     createdAt: toDate(d.createdAt),
     updatedAt: toDate(d.updatedAt),
   };
@@ -288,16 +289,26 @@ export class UsersStore {
     return updated ?? current;
   }
 
-  /** Read-modify-write on the user doc, retrying on conflict. */
-  async retryRmw(clerkId: string, patch: Record<string, unknown>): Promise<CouchUser | null> {
+  /** Read-modify-write on the user doc, retrying on conflict. The patch may
+   * be a plain object or a function of the current parsed doc (for nested
+   * merges like `deviceKeys`). */
+  async retryRmw(
+    clerkId: string,
+    patch: Record<string, unknown> | ((current: Record<string, unknown>) => Record<string, unknown>),
+  ): Promise<CouchUser | null> {
     const updated = await retryOnConflict(`user ${clerkId}`, async () => {
       const doc = await users()
         .get(clerkId)
         .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
       if (!doc) return null;
+      const current = parseDoc(CouchUserSchema, doc, USERS, clerkId);
+      const resolved =
+        typeof patch === "function"
+          ? patch(current as unknown as Record<string, unknown>)
+          : patch;
       const merged = {
-        ...parseDoc(CouchUserSchema, doc, USERS, clerkId),
-        ...patch,
+        ...current,
+        ...resolved,
       } as unknown as MaybeDocument;
       const res = await users().insert(merged, clerkId);
       return toUser({
@@ -376,6 +387,65 @@ export class UsersStore {
       updatedAt: new Date().toISOString(),
     });
     return version;
+  }
+
+  /**
+   * Registers (or re-registers) one device key for the E2E dictionary,
+   * bumping that device's own version. Device slots are independent —
+   * registering a phone never stales a laptop's wraps.
+   */
+  async registerDeviceKey(
+    clerkId: string,
+    deviceId: string,
+    publicKey: string,
+  ): Promise<number> {
+    const id = deviceId.trim();
+    if (!id || id.length > 128 || /[:\s]/.test(id)) {
+      throw new Error("Invalid deviceId");
+    }
+    const updated = await this.retryRmw(clerkId, (current) => {
+      const deviceKeys: Record<string, { publicKey: string; version: number; updatedAt: string }> =
+        { ...(current.deviceKeys ?? {}) };
+      const version = (deviceKeys[id]?.version ?? 0) + 1;
+      deviceKeys[id] = {
+        publicKey: publicKey.trim(),
+        version,
+        updatedAt: new Date().toISOString(),
+      };
+      return { deviceKeys, updatedAt: new Date().toISOString() };
+    });
+    if (!updated) throw new Error("User not found");
+    return updated.deviceKeys?.[id]?.version ?? 0;
+  }
+
+  /**
+   * All dictionary-capable devices of [clerkId]: one entry per registered
+   * per-device key, plus the legacy single key as the `"default"` device
+   * for users who never migrated.
+   */
+  async getUserDevices(
+    clerkId: string,
+  ): Promise<{ deviceId: string; encPublicKey: string; encPublicKeyVersion: number }[]> {
+    const user = await this.getUserByClerkId(clerkId);
+    if (!user) return [];
+    const out: { deviceId: string; encPublicKey: string; encPublicKeyVersion: number }[] = [];
+    for (const [deviceId, key] of Object.entries(user.deviceKeys ?? {})) {
+      if (!key.publicKey) continue;
+      out.push({
+        deviceId,
+        encPublicKey: key.publicKey,
+        encPublicKeyVersion: key.version,
+      });
+    }
+    // Legacy fallback so pre-registry keys keep working until re-registered.
+    if (out.length === 0 && user.encPublicKey) {
+      out.push({
+        deviceId: "default",
+        encPublicKey: user.encPublicKey,
+        encPublicKeyVersion: user.encPublicKeyVersion,
+      });
+    }
+    return out;
   }
 
   /**

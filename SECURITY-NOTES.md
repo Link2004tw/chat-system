@@ -62,7 +62,8 @@ we consciously accept:
    secure storage — `ChatCache.open()`). Devices without usable secure
    storage fall back to an in-memory cache rather than writing plaintext.
 
-4. **Multi-device key churn.** All devices of one user share a single
-   registered public key; opening the dictionary on a second device bumps
-   the version and stales existing wraps. Self-healing makes this invisible
-   in practice.
+4. **Multi-device keys are independent.** Each device registers its own
+   X25519 key under a stable `deviceId` (`chat_users.deviceKeys`), so
+   opening the dictionary on one device never stales another's wraps.
+   Users who only ever had the legacy single user-level key map to the
+   `"default"` device slot until they re-register per-device.

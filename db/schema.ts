@@ -64,15 +64,29 @@ const JoinRequestStatus = z.enum(["pending", "approved", "rejected"]);
 
 // ── Document schemas ─────────────────────────────────────────────────────
 
-/** Dictionary wrap (stored in `chat_doc.dictionaryWraps`). */
+/** Dictionary wrap (stored in `chat_doc.dictionaryWraps`). One per member
+ * device; wraps without a deviceId target the legacy user-level key. */
 export const DictionaryWrapSchema = z
   .object({
     userId: z.string(),
+    /** Registered device the wrap targets ("default" = legacy single key). */
+    deviceId: z.string().optional(),
     deviceKeyVersion: z.number(),
     encKey: z.string(),
     iv: z.string(),
     authTag: z.string(),
     wrapPub: z.string(),
+  })
+  .strict();
+
+/** One registered device key of a user (dictionary E2E). Lives in
+ * `chat_users.deviceKeys[deviceId]`; the legacy single key maps to
+ * `"default"`. */
+export const DeviceKeySchema = z
+  .object({
+    publicKey: z.string(),
+    version: z.number(),
+    updatedAt: z.string(),
   })
   .strict();
 
@@ -110,8 +124,12 @@ export const CouchUserSchema = z
     /** Clerk ids this user has blocked (spec §14 "Blocked Users"). */
     blocked: z.array(z.string()).default([]),
     deviceToken: z.string(),
+    /** Legacy single device key (pre per-device registry). Read-only after
+     * migration: new registrations go into `deviceKeys`. */
     encPublicKey: z.string(),
     encPublicKeyVersion: z.number(),
+    /** Per-device registered public keys for the E2E dictionary. */
+    deviceKeys: z.record(z.string(), DeviceKeySchema).optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
     _rev: z.string().optional(),

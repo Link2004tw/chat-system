@@ -395,10 +395,28 @@ async function main() {
   const pushTok = await api("POST", "/api/user/push-token", bob, { token: "fcm-test-token-123" });
   check("register push token", pushTok.status === 200, pushTok);
 
-  // Wrap coverage: a save must wrap the chat key for every member holding
-  // a device key — here that's alice herself.
+  // Wrap coverage: a save must wrap the chat key for every registered
+  // device — alice has her legacy "default" slot plus a per-device one.
   const aliceKeyGet = await api("GET", "/api/user/public-key", alice);
   const aliceKeyVersion = (aliceKeyGet.data?.version as number) ?? 0;
+  check(
+    "legacy key reads back as the default device",
+    Array.isArray(aliceKeyGet.data?.devices) &&
+      aliceKeyGet.data.devices.length === 1 &&
+      aliceKeyGet.data.devices[0].deviceId === "default" &&
+      aliceKeyGet.data.devices[0].version === aliceKeyVersion,
+    aliceKeyGet.data,
+  );
+
+  const phoneKey = await api("POST", "/api/user/public-key", alice, {
+    encPublicKey: "MIIB-test-phone-key",
+    deviceId: "e2e-alice-phone",
+  });
+  check(
+    "register per-device public key",
+    phoneKey.status === 200 && phoneKey.data?.deviceId === "e2e-alice-phone",
+    phoneKey,
+  );
 
   const noWrapPut = await api("PUT", `/api/chats/${groupId}/dictionary`, alice, {
     dictionary: {
@@ -430,10 +448,19 @@ async function main() {
           authTag: "wrap-tag",
           wrapPub: "wrap-pub",
         },
+        {
+          userId: aliceId,
+          deviceId: "e2e-alice-phone",
+          deviceKeyVersion: phoneKey.data?.version ?? 1,
+          encKey: "wrap-key-2",
+          iv: "wrap-iv",
+          authTag: "wrap-tag",
+          wrapPub: "wrap-pub",
+        },
       ],
     },
   });
-  check("save dictionary", dictPut.status === 200, dictPut);
+  check("save dictionary (both devices wrapped)", dictPut.status === 200, dictPut);
 
   const dictGet = await api("GET", `/api/chats/${groupId}/dictionary`, alice);
   check("read dictionary version 1", dictGet.data?.dictionary?.version === 1, dictGet.data);

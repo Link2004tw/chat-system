@@ -50,6 +50,8 @@ export interface DictionaryContext {
     userId: string;
     clerkId: string;
     username: string;
+    /** Registered device this entry targets ("default" = legacy single key). */
+    deviceId: string;
     encPublicKey: string;
     encPublicKeyVersion: number;
   }[];
@@ -77,6 +79,7 @@ function validatePayload(payload: DictionaryPayload): void {
   for (const w of payload.wraps) {
     if (
       typeof w.userId !== "string" ||
+      (w.deviceId !== undefined && typeof w.deviceId !== "string") ||
       typeof w.deviceKeyVersion !== "number" ||
       typeof w.encKey !== "string" ||
       typeof w.iv !== "string" ||
@@ -114,6 +117,7 @@ export class DictionaryStore {
 
     const wraps = ((d.dictionaryWraps ?? []) as DictionaryWrap[]).map((w) => ({
       userId: w.userId,
+      deviceId: w.deviceId,
       deviceKeyVersion: w.deviceKeyVersion,
       encKey: w.encKey,
       iv: w.iv,
@@ -134,8 +138,9 @@ export class DictionaryStore {
   }
 
   /**
-   * All chat members joined with their registered device key (from the user
-   * record), so clients know who to wrap the chat key for.
+   * All chat members expanded per registered device (one entry per member
+   * device), so clients wrap the chat key for every device individually.
+   * Members whose keys aren't registered yet are omitted.
    */
   async loadParticipants(chatId: string): Promise<DictionaryContext["participants"]> {
     // Members via `_all_docs` range scan on the `chatId:` doc-id prefix.
@@ -149,13 +154,18 @@ export class DictionaryStore {
       if (!row.doc) continue;
       const userId = parseDoc(MemberDocSchema, row.doc, MEMBERS, row.id).userId;
       const user = await usersStore.getUserByClerkId(userId);
-      participants.push({
-        userId,
-        clerkId: userId,
-        username: user?.username ?? "",
-        encPublicKey: user?.encPublicKey ?? "",
-        encPublicKeyVersion: user?.encPublicKeyVersion ?? 0,
-      });
+      if (!user) continue;
+      const username = user.username ?? "";
+      for (const device of await usersStore.getUserDevices(userId)) {
+        participants.push({
+          userId,
+          clerkId: userId,
+          username,
+          deviceId: device.deviceId,
+          encPublicKey: device.encPublicKey,
+          encPublicKeyVersion: device.encPublicKeyVersion,
+        });
+      }
     }
     return participants;
   }
@@ -186,13 +196,16 @@ export class DictionaryStore {
     }
 
     const participants = await this.loadParticipants(chatId);
-    const wrapsByUser = new Map(payload.wraps.map((w) => [w.userId, w]));
+    // Wraps are keyed (userId, deviceId); missing deviceId = legacy
+    // "default" slot.
+    const wrapsByDevice = new Map(
+      payload.wraps.map((w) => [`${w.userId}\u0000${w.deviceId ?? "default"}`, w]),
+    );
     for (const p of participants) {
-      if (!p.encPublicKey) continue; // never registered a key — nothing to wrap for
-      const wrap = wrapsByUser.get(p.userId);
+      const wrap = wrapsByDevice.get(`${p.userId}\u0000${p.deviceId}`);
       if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
         throw new DictionaryVersionConflictError(
-          `dictionary.wraps must cover ${p.userId} at their current device-key version`,
+          `dictionary.wraps must cover ${p.userId}/${p.deviceId} at their current device-key version`,
         );
       }
     }
@@ -205,6 +218,7 @@ export class DictionaryStore {
     };
     const dictionaryWraps = payload.wraps.map((w) => ({
       userId: w.userId,
+      ...(w.deviceId !== undefined ? { deviceId: w.deviceId } : {}),
       deviceKeyVersion: w.deviceKeyVersion,
       encKey: w.encKey,
       iv: w.iv,

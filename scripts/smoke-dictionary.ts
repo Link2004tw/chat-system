@@ -122,9 +122,11 @@ async function main() {
   const none = await dictionaryStore.getDictionary(chat._id, "user_alice");
   check("no dictionary yet → null", none.dictionary === null);
   check(
-    "participants carry keys",
-    none.participants.length === 2 &&
-      none.participants.find((p) => p.userId === "user_bob")?.encPublicKey === "bobpubkey2",
+    "participants carry per-device keys",
+    none.participants.length === 1 &&
+      none.participants[0]?.userId === "user_bob" &&
+      none.participants[0]?.deviceId === "default" &&
+      none.participants[0]?.encPublicKey === "bobpubkey2",
   );
 
   const saved = await dictionaryStore.saveDictionary(chat._id, "user_alice", payload(1));
@@ -173,6 +175,41 @@ async function main() {
     payload(4, "covered"),
   );
   check("full coverage saves fine (keyless members exempt)", covered.version === 4);
+
+  console.log("Per-device keys…");
+  // Registering one device hides the legacy key from coverage — every
+  // registered device slot must be wrapped individually.
+  const vPhone = await usersStore.registerDeviceKey("user_bob", "bob-phone", "bobpubkey3");
+  check("device registration starts at version 1", vPhone === 1, String(vPhone));
+  const devices = await usersStore.getUserDevices("user_bob");
+  check(
+    "device slots replace the legacy key",
+    devices.length === 1 && devices[0]!.deviceId === "bob-phone",
+    JSON.stringify(devices),
+  );
+  await expectErrorType(
+    "missing device wrap rejected as conflict",
+    "DictionaryVersionConflictError",
+    () => dictionaryStore.saveDictionary(chat._id, "user_alice", payload(5)),
+  );
+  const perDevice = payload(5);
+  perDevice.wraps.push({
+    userId: "user_bob",
+    deviceId: "bob-phone",
+    deviceKeyVersion: vPhone,
+    encKey: "wrapkey2",
+    iv: "wiv",
+    authTag: "wtag",
+    wrapPub: "wpub",
+  });
+  const savedPerDevice = await dictionaryStore.saveDictionary(chat._id, "user_alice", perDevice);
+  check("per-device coverage saves", savedPerDevice.version === 5);
+  const reRead = await dictionaryStore.getDictionary(chat._id, "user_bob");
+  check(
+    "deviceId round-trips on wraps",
+    reRead.dictionary?.wraps.some((w) => w.deviceId === "bob-phone") === true,
+    JSON.stringify(reRead.dictionary?.wraps),
+  );
 
   await expectError("stale-version conflict is a DictionaryVersionConflictError", () =>
     dictionaryStore.saveDictionary(chat._id, "user_alice", payload(2)),
