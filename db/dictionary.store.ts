@@ -102,25 +102,7 @@ export class DictionaryStore {
       throw new Error("You are not a member of this chat");
     }
 
-    // Members via `_all_docs` range scan on the `chatId:` doc-id prefix.
-    const memberRes = await members().list({
-      startkey: `${chatId}:`,
-      endkey: `${chatId}:\ufff0`,
-      include_docs: true,
-    });
-    const participants: DictionaryContext["participants"] = [];
-    for (const row of memberRes.rows) {
-      if (!row.doc) continue;
-      const userId = parseDoc(MemberDocSchema, row.doc, MEMBERS, row.id).userId;
-      const user = await usersStore.getUserByClerkId(userId);
-      participants.push({
-        userId,
-        clerkId: userId,
-        username: user?.username ?? "",
-        encPublicKey: user?.encPublicKey ?? "",
-        encPublicKeyVersion: user?.encPublicKeyVersion ?? 0,
-      });
-    }
+    const participants = await this.loadParticipants(chatId);
 
     const chatDoc = await chats()
       .get(chatId)
@@ -152,10 +134,43 @@ export class DictionaryStore {
   }
 
   /**
+   * All chat members joined with their registered device key (from the user
+   * record), so clients know who to wrap the chat key for.
+   */
+  async loadParticipants(chatId: string): Promise<DictionaryContext["participants"]> {
+    // Members via `_all_docs` range scan on the `chatId:` doc-id prefix.
+    const memberRes = await members().list({
+      startkey: `${chatId}:`,
+      endkey: `${chatId}:\ufff0`,
+      include_docs: true,
+    });
+    const participants: DictionaryContext["participants"] = [];
+    for (const row of memberRes.rows) {
+      if (!row.doc) continue;
+      const userId = parseDoc(MemberDocSchema, row.doc, MEMBERS, row.id).userId;
+      const user = await usersStore.getUserByClerkId(userId);
+      participants.push({
+        userId,
+        clerkId: userId,
+        username: user?.username ?? "",
+        encPublicKey: user?.encPublicKey ?? "",
+        encPublicKeyVersion: user?.encPublicKeyVersion ?? 0,
+      });
+    }
+    return participants;
+  }
+
+  /**
    * Stores a fully self-contained dictionary payload. Any member may save;
    * the version must strictly increase — checked inside the same RMW that
    * writes the chat doc (version check + PUT with `_rev`), with conflict
    * retry so concurrent saves can't clobber each other.
+   *
+   * Wrap coverage: every member with a registered device key must receive a
+   * wrap at their current key version, so a save can never silently lock
+   * other members out. A violation is reported as a version conflict (409)
+   * — the saver's view of the participants was stale; they re-fetch, wrap
+   * for everyone and retry.
    */
   async saveDictionary(
     chatId: string,
@@ -168,6 +183,18 @@ export class DictionaryStore {
     if (!chat) throw new Error("Chat not found");
     if (!chatsStore.isUserInChat(chat, clerkUserId)) {
       throw new Error("You are not a member of this chat");
+    }
+
+    const participants = await this.loadParticipants(chatId);
+    const wrapsByUser = new Map(payload.wraps.map((w) => [w.userId, w]));
+    for (const p of participants) {
+      if (!p.encPublicKey) continue; // never registered a key — nothing to wrap for
+      const wrap = wrapsByUser.get(p.userId);
+      if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
+        throw new DictionaryVersionConflictError(
+          `dictionary.wraps must cover ${p.userId} at their current device-key version`,
+        );
+      }
     }
 
     const dictionary: StoredDictionary = {

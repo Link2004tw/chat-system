@@ -31,23 +31,46 @@ async function expectError(label: string, fn: () => Promise<unknown>) {
   }
 }
 
+/** Like expectError, but also asserts the thrown error's class name. */
+async function expectErrorType(
+  label: string,
+  errorName: string,
+  fn: () => Promise<unknown>,
+) {
+  try {
+    await fn();
+    check(label, false, "no error thrown");
+  } catch (err) {
+    check(label, (err as Error)?.name === errorName, String(err));
+  }
+}
+
 function payload(version: number, ciphertext = "abc"): DictionaryPayload {
   return {
     ciphertext,
     iv: "iv1",
     authTag: "tag1",
     version,
-    wraps: [
-      {
-        userId: "user_bob",
-        deviceKeyVersion: 1,
-        encKey: "wrapkey",
-        iv: "wiv",
-        authTag: "wtag",
-        wrapPub: "wpub",
-      },
-    ],
+    wraps: [bobWrap()],
   };
+}
+
+/** A wrap for bob at his CURRENT registered key version (coverage-valid). */
+function bobWrap(): DictionaryPayload["wraps"][number] {
+  return {
+    userId: "user_bob",
+    // usersStore is read fresh in main(); kept in sync via setBobVersion().
+    deviceKeyVersion: currentBobVersion,
+    encKey: "wrapkey",
+    iv: "wiv",
+    authTag: "wtag",
+    wrapPub: "wpub",
+  };
+}
+
+let currentBobVersion = 0;
+function setBobVersion(v: number) {
+  currentBobVersion = v;
 }
 
 async function main() {
@@ -67,10 +90,12 @@ async function main() {
   console.log("Device keys…");
   const v1 = await usersStore.registerEncPublicKey("user_bob", "bobpubkey");
   check("public key version bumps to 1", v1 === 1, String(v1));
+  setBobVersion(1);
   const bob = await usersStore.getUserByClerkId("user_bob");
   check("public key stored", bob?.encPublicKey === "bobpubkey");
   const v2 = await usersStore.registerEncPublicKey("user_bob", "bobpubkey2");
   check("re-register bumps to 2", v2 === 2, String(v2));
+  setBobVersion(2);
 
   console.log("Push tokens…");
   await usersStore.registerPushToken("user_alice", "tokA");
@@ -119,6 +144,36 @@ async function main() {
   );
   const saved2 = await dictionaryStore.saveDictionary(chat._id, "user_bob", payload(2, "newblob"));
   check("member can save newer version", saved2.version === 2);
+
+  console.log("Wrap coverage…");
+  // alice has no registered key → needs no wrap; bob's wrap must exist at
+  // his current device-key version. Violations surface as version
+  // conflicts (HTTP 409) so clients refetch + rewrap + retry.
+  await expectErrorType(
+    "stale wrap version rejected as conflict",
+    "DictionaryVersionConflictError",
+    async () => {
+      const p = payload(3);
+      p.wraps[0]!.deviceKeyVersion = currentBobVersion - 1;
+      await dictionaryStore.saveDictionary(chat._id, "user_alice", p);
+    },
+  );
+  await expectErrorType(
+    "missing wrap rejected as conflict",
+    "DictionaryVersionConflictError",
+    async () => {
+      const p = payload(3);
+      p.wraps = [];
+      await dictionaryStore.saveDictionary(chat._id, "user_alice", p);
+    },
+  );
+  const covered = await dictionaryStore.saveDictionary(
+    chat._id,
+    "user_alice",
+    payload(4, "covered"),
+  );
+  check("full coverage saves fine (keyless members exempt)", covered.version === 4);
+
   await expectError("stale-version conflict is a DictionaryVersionConflictError", () =>
     dictionaryStore.saveDictionary(chat._id, "user_alice", payload(2)),
   );

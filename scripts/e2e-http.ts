@@ -395,13 +395,42 @@ async function main() {
   const pushTok = await api("POST", "/api/user/push-token", bob, { token: "fcm-test-token-123" });
   check("register push token", pushTok.status === 200, pushTok);
 
-  const dictPut = await api("PUT", `/api/chats/${groupId}/dictionary`, alice, {
+  // Wrap coverage: a save must wrap the chat key for every member holding
+  // a device key — here that's alice herself.
+  const aliceKeyGet = await api("GET", "/api/user/public-key", alice);
+  const aliceKeyVersion = (aliceKeyGet.data?.version as number) ?? 0;
+
+  const noWrapPut = await api("PUT", `/api/chats/${groupId}/dictionary`, alice, {
     dictionary: {
       ciphertext: "base64-cipher",
       iv: "iv",
       authTag: "tag",
       version: 1,
       wraps: [],
+    },
+  });
+  check(
+    "save without required wrap returns 409",
+    noWrapPut.status === 409 && noWrapPut.data?.error?.includes("cover"),
+    noWrapPut,
+  );
+
+  const dictPut = await api("PUT", `/api/chats/${groupId}/dictionary`, alice, {
+    dictionary: {
+      ciphertext: "base64-cipher",
+      iv: "iv",
+      authTag: "tag",
+      version: 1,
+      wraps: [
+        {
+          userId: aliceId,
+          deviceKeyVersion: aliceKeyVersion,
+          encKey: "wrap-key",
+          iv: "wrap-iv",
+          authTag: "wrap-tag",
+          wrapPub: "wrap-pub",
+        },
+      ],
     },
   });
   check("save dictionary", dictPut.status === 200, dictPut);
