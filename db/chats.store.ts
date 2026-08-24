@@ -429,6 +429,12 @@ export class ChatsStore {
   /**
    * Marks the newest message as read for [clerkId] (mirrors makeAsRead).
    * Uses the chat doc's lastMessage fields, maintained by message creation.
+   *
+   * The member-doc write is an RMW with conflict retry — concurrent read
+   * acks (socket "read" vs chat-list tap) would otherwise 409 on a stale
+   * `_rev`. A retry may overwrite a *newer* cursor set between attempts by
+   * [advanceReadCursor]; acceptable here since both write "read up to
+   * latest" for the same user's newest message.
    */
   async makeAsRead(
     chatId: string,
@@ -436,26 +442,29 @@ export class ChatsStore {
   ): Promise<{ updated: boolean; lastReadMessage: string | null }> {
     const chat = await chatDocData(chatId);
     if (!chat) throw new Error("Chat not found or user not a participant");
-    if (!chat.lastMessage) {
+    const lastMessage = chat.lastMessage;
+    if (!lastMessage) {
       return { updated: false, lastReadMessage: null };
     }
     const memberId = `${chatId}:${clerkId}`;
-    const doc = await members()
-      .get(memberId)
-      .catch(() => null);
-    if (!doc) throw new Error("Chat not found or user not a participant");
-    await members().insert(
-      {
-        ...asRecord(doc),
-        lastReadMessage: chat.lastMessage,
-        lastReadAt: new Date().toISOString(),
-      } as Record<string, unknown>,
-      memberId,
-    );
-    // The member's read cursor is part of the ChatView; their unread count
-    // changed too (invalidateChat also busts the chat's unread keys).
-    await Promise.all([cache.invalidateChat(chatId), cache.invalidateUnreadUser(chatId, clerkId)]);
-    return { updated: true, lastReadMessage: chat.lastMessage };
+    return retryOnConflict(`member ${memberId}`, async () => {
+      const doc = await members()
+        .get(memberId)
+        .catch(() => null);
+      if (!doc) throw new Error("Chat not found or user not a participant");
+      await members().insert(
+        {
+          ...asRecord(doc),
+          lastReadMessage: lastMessage,
+          lastReadAt: new Date().toISOString(),
+        } as Record<string, unknown>,
+        memberId,
+      );
+      // The member's read cursor is part of the ChatView; their unread count
+      // changed too (invalidateChat also busts the chat's unread keys).
+      await Promise.all([cache.invalidateChat(chatId), cache.invalidateUnreadUser(chatId, clerkId)]);
+      return { updated: true, lastReadMessage: lastMessage };
+    }) as Promise<{ updated: boolean; lastReadMessage: string | null }>;
   }
 
   /**
@@ -476,28 +485,45 @@ export class ChatsStore {
     lastReadAt: string | null;
   }> {
     const memberId = `${chatId}:${clerkId}`;
-    const doc = await members()
-      .get(memberId)
-      .catch(() => null);
-    if (!doc) throw new Error("Chat not found or user not a participant");
-    const member = parseDoc(MemberDocSchema, doc, MEMBERS, memberId);
-    if (member.lastReadAt && member.lastReadAt >= createdAt) {
-      return {
-        updated: false,
-        lastReadMessage: member.lastReadMessage,
-        lastReadAt: member.lastReadAt,
-      };
-    }
-    await members().insert(
-      {
-        ...asRecord(doc),
-        lastReadMessage: messageId,
-        lastReadAt: createdAt,
-      } as Record<string, unknown>,
-      memberId,
-    );
-    await Promise.all([cache.invalidateChat(chatId), cache.invalidateUnreadUser(chatId, clerkId)]);
-    return { updated: true, lastReadMessage: messageId, lastReadAt: createdAt };
+    // RMW with conflict retry — concurrent read acks for the same member
+    // (e.g. rapid room open + chat-list tap) race on the doc's `_rev`. The
+    // forward-only check re-runs on each retry, so a losing stale attempt
+    // no-ops against the winner instead of clobbering it.
+    return retryOnConflict(
+      `member ${memberId}`,
+      async (): Promise<{
+        updated: boolean;
+        lastReadMessage: string | null;
+        lastReadAt: string | null;
+      }> => {
+        const doc = await members()
+          .get(memberId)
+          .catch(() => null);
+        if (!doc) throw new Error("Chat not found or user not a participant");
+        const member = parseDoc(MemberDocSchema, doc, MEMBERS, memberId);
+        if (member.lastReadAt && member.lastReadAt >= createdAt) {
+          return {
+            updated: false,
+            lastReadMessage: member.lastReadMessage,
+            lastReadAt: member.lastReadAt,
+          };
+        }
+        await members().insert(
+          {
+            ...asRecord(doc),
+            lastReadMessage: messageId,
+            lastReadAt: createdAt,
+          } as Record<string, unknown>,
+          memberId,
+        );
+        await Promise.all([cache.invalidateChat(chatId), cache.invalidateUnreadUser(chatId, clerkId)]);
+        return { updated: true, lastReadMessage: messageId, lastReadAt: createdAt };
+      },
+    ) as Promise<{
+      updated: boolean;
+      lastReadMessage: string | null;
+      lastReadAt: string | null;
+    }>;
   }
 
   /**
@@ -799,27 +825,31 @@ export class ChatsStore {
   /** Adds a member to a chat (join / invite / auto-join). */
   async addMember(chatId: string, clerkId: string, role: MemberRole = "member"): Promise<void> {
     const memberId = `${chatId}:${clerkId}`;
-    const existing = await members()
-      .get(memberId)
-      .catch(() => null);
     const now = new Date().toISOString();
-    const base = {
-      chatId,
-      userId: clerkId,
-      role,
-      mutedUntil: null,
-      lastReadMessage: null,
-      lastReadAt: null,
-      joinedAt: existing ? ((asRecord(existing).joinedAt as string) ?? now) : now,
-    };
-    if (existing) {
-      await members().insert(
-        { ...asRecord(existing), ...base } as Record<string, unknown>,
-        memberId,
-      );
-    } else {
-      await members().insert(base as Record<string, unknown>, memberId);
-    }
+    // Get-or-create is racy too: two concurrent joins both see "missing",
+    // the second bare insert hits a 409 — retry re-reads and patches.
+    await retryOnConflict(`member ${memberId}`, async () => {
+      const existing = await members()
+        .get(memberId)
+        .catch(() => null);
+      const base = {
+        chatId,
+        userId: clerkId,
+        role,
+        mutedUntil: null,
+        lastReadMessage: null,
+        lastReadAt: null,
+        joinedAt: existing ? ((asRecord(existing).joinedAt as string) ?? now) : now,
+      };
+      if (existing) {
+        await members().insert(
+          { ...asRecord(existing), ...base } as Record<string, unknown>,
+          memberId,
+        );
+      } else {
+        await members().insert(base as Record<string, unknown>, memberId);
+      }
+    });
     await cache.invalidateChat(chatId);
   }
 
@@ -837,11 +867,13 @@ export class ChatsStore {
   /** Updates a member's role (owner transfer on leave). */
   async setMemberRole(chatId: string, clerkId: string, role: MemberRole): Promise<void> {
     const memberId = `${chatId}:${clerkId}`;
-    const doc = await members()
-      .get(memberId)
-      .catch(() => null);
-    if (!doc) throw new Error("Member not found");
-    await members().insert({ ...asRecord(doc), role } as Record<string, unknown>, memberId);
+    await retryOnConflict(`member ${memberId}`, async () => {
+      const doc = await members()
+        .get(memberId)
+        .catch(() => null);
+      if (!doc) throw new Error("Member not found");
+      await members().insert({ ...asRecord(doc), role } as Record<string, unknown>, memberId);
+    });
     await cache.invalidateChat(chatId);
   }
 
@@ -883,17 +915,19 @@ export class ChatsStore {
     mutedUntil: string | null,
   ): Promise<string | null> {
     const memberId = `${chatId}:${clerkUserId}`;
-    const doc = await members()
-      .get(memberId)
-      .catch(() => null);
-    if (!doc) throw new Error("Member not found");
-    await members().insert(
-      {
-        ...asRecord(doc),
-        mutedUntil,
-      } as Record<string, unknown>,
-      memberId,
-    );
+    await retryOnConflict(`member ${memberId}`, async () => {
+      const doc = await members()
+        .get(memberId)
+        .catch(() => null);
+      if (!doc) throw new Error("Member not found");
+      await members().insert(
+        {
+          ...asRecord(doc),
+          mutedUntil,
+        } as Record<string, unknown>,
+        memberId,
+      );
+    });
     await cache.invalidateChat(chatId);
     return mutedUntil;
   }
@@ -908,17 +942,19 @@ export class ChatsStore {
     muted: boolean,
   ): Promise<boolean> {
     const memberId = `${chatId}:${clerkUserId}`;
-    const doc = await members()
-      .get(memberId)
-      .catch(() => null);
-    if (!doc) throw new Error("Member not found");
-    await members().insert(
-      {
-        ...asRecord(doc),
-        mutedByUser: muted,
-      } as Record<string, unknown>,
-      memberId,
-    );
+    await retryOnConflict(`member ${memberId}`, async () => {
+      const doc = await members()
+        .get(memberId)
+        .catch(() => null);
+      if (!doc) throw new Error("Member not found");
+      await members().insert(
+        {
+          ...asRecord(doc),
+          mutedByUser: muted,
+        } as Record<string, unknown>,
+        memberId,
+      );
+    });
     await cache.invalidateChat(chatId);
     return muted;
   }

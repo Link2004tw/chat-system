@@ -277,6 +277,41 @@ async function main() {
       ?.length ?? 0) === 0,
   );
 
+  console.log("Concurrent read receipts…");
+  // Two acks racing on the same member doc (socket "read" vs chat-list tap)
+  // must not surface a CouchDB 409 — the RMW retries on conflict instead.
+  const [cc1, cc2] = await Promise.all([
+    chatsStore.advanceReadCursor(dm._id, "user_bob", rr1._id, rr1.createdAt),
+    chatsStore.advanceReadCursor(dm._id, "user_bob", rr2._id, rr2.createdAt),
+  ]);
+  check(
+    "concurrent advanceReadCursor calls resolve without conflict",
+    typeof cc1.updated === "boolean" && typeof cc2.updated === "boolean",
+    JSON.stringify([cc1, cc2]),
+  );
+  const makeAsReadRace = await Promise.allSettled([
+    chatsStore.makeAsRead(dm._id, "user_bob"),
+    chatsStore.advanceReadCursor(dm._id, "user_bob", rr2._id, rr2.createdAt),
+  ]);
+  check(
+    "makeAsRead racing advanceReadCursor resolves without conflict",
+    makeAsReadRace.every((r) => r.status === "fulfilled"),
+    JSON.stringify(makeAsReadRace),
+  );
+  // The cursor is forward-only, so after both races the newest message is
+  // already covered — re-acking it is a no-op.
+  const cursorAfterRaces = await chatsStore.advanceReadCursor(
+    dm._id,
+    "user_bob",
+    rr2._id,
+    rr2.createdAt,
+  );
+  check(
+    "cursor ends forward-most after the races",
+    cursorAfterRaces.updated === false,
+    JSON.stringify(cursorAfterRaces),
+  );
+
   console.log("Mentions…");
   const alice = { userId: "user_alice", username: "alice" };
   const bob = { userId: "user_bob", username: "bob" };
