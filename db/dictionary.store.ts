@@ -38,6 +38,19 @@ export class DictionaryVersionConflictError extends Error {
   }
 }
 
+/**
+ * Thrown when a save's wrap set doesn't cover every registered member
+ * device at its current key version. Mapped to HTTP 422 — distinct from
+ * the version-conflict 409 so clients don't mistake a coverage problem
+ * for a concurrent save and retry into the same wall.
+ */
+export class DictionaryCoverageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DictionaryCoverageError";
+  }
+}
+
 export interface DictionaryContext {
   dictionary: {
     ciphertext: string;
@@ -222,7 +235,7 @@ export class DictionaryStore {
         }
       }
       if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
-        throw new DictionaryVersionConflictError(
+        throw new DictionaryCoverageError(
           `dictionary.wraps must cover ${p.userId}/${p.deviceId} at their current device-key version`,
         );
       }

@@ -1,6 +1,10 @@
 import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
-import { DictionaryVersionConflictError, dictionaryStore } from "../../db/dictionary.store.js";
+import {
+  DictionaryCoverageError,
+  DictionaryVersionConflictError,
+  dictionaryStore,
+} from "../../db/dictionary.store.js";
 import { usersStore } from "../../db/users.store.js";
 import { chatsStore } from "../../db/chats.store.js";
 import { messagesStore } from "../../db/messages.store.js";
@@ -892,6 +896,12 @@ export default async function chatIdRoutes(app: FastifyInstance) {
       try {
         result = await dictionaryStore.saveDictionary(chatId, clerkUserId, payload);
       } catch (err) {
+        if (err instanceof DictionaryCoverageError) {
+          // The saver's participant view was stale or incomplete — this is
+          // not a version race; retrying blind won't fix it. 422 so the
+          // client surfaces the real problem instead of merge-retrying.
+          return reply.code(422).send({ error: err.message });
+        }
         if (err instanceof DictionaryVersionConflictError) {
           // A concurrent save won — the client should re-fetch, merge and retry.
           return reply.code(409).send({ error: err.message });

@@ -149,11 +149,12 @@ async function main() {
 
   console.log("Wrap coverage…");
   // alice has no registered key → needs no wrap; bob's wrap must exist at
-  // his current device-key version. Violations surface as version
-  // conflicts (HTTP 409) so clients refetch + rewrap + retry.
+  // his current device-key version. Violations are coverage errors
+  // (HTTP 422) — distinct from version conflicts (409) so clients don't
+  // merge-retry into the same wall.
   await expectErrorType(
-    "stale wrap version rejected as conflict",
-    "DictionaryVersionConflictError",
+    "stale wrap version rejected as coverage error",
+    "DictionaryCoverageError",
     async () => {
       const p = payload(3);
       p.wraps[0]!.deviceKeyVersion = currentBobVersion - 1;
@@ -161,8 +162,8 @@ async function main() {
     },
   );
   await expectErrorType(
-    "missing wrap rejected as conflict",
-    "DictionaryVersionConflictError",
+    "missing wrap rejected as coverage error",
+    "DictionaryCoverageError",
     async () => {
       const p = payload(3);
       p.wraps = [];
@@ -188,8 +189,8 @@ async function main() {
     JSON.stringify(devices),
   );
   await expectErrorType(
-    "missing device wrap rejected as conflict",
-    "DictionaryVersionConflictError",
+    "missing device wrap rejected as coverage error",
+    "DictionaryCoverageError",
     () => dictionaryStore.saveDictionary(chat._id, "user_alice", payload(5)),
   );
   const perDevice = payload(5);

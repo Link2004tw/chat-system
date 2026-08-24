@@ -428,8 +428,8 @@ async function main() {
     },
   });
   check(
-    "save without required wrap returns 409",
-    noWrapPut.status === 409 && noWrapPut.data?.error?.includes("cover"),
+    "save without required wrap returns 422",
+    noWrapPut.status === 422 && noWrapPut.data?.error?.includes("cover"),
     noWrapPut,
   );
 
