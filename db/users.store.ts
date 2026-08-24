@@ -406,7 +406,24 @@ export class UsersStore {
     const updated = await this.retryRmw(clerkId, (current) => {
       const deviceKeys: Record<string, { publicKey: string; version: number; updatedAt: string }> =
         { ...(current.deviceKeys ?? {}) };
-      const version = (deviceKeys[id]?.version ?? 0) + 1;
+      let version = (deviceKeys[id]?.version ?? 0) + 1;
+      // Legacy adoption: a user's first per-device registration keeps the
+      // pre-registry single key's version when it's literally the same
+      // public key — wraps made against the legacy key stay valid for this
+      // device instead of orphaning every existing chat dictionary.
+      const legacyPub = current.encPublicKey as string | undefined;
+      const legacyVersion = current.encPublicKeyVersion as number;
+      if (
+        Object.keys(deviceKeys).length === 0 &&
+        legacyPub &&
+        legacyVersion > 0 &&
+        legacyPub === publicKey.trim()
+      ) {
+        version = legacyVersion;
+        console.info(
+          `[device-keys] ${clerkId}: adopted legacy key (v${legacyVersion}) into device "${id}"`,
+        );
+      }
       deviceKeys[id] = {
         publicKey: publicKey.trim(),
         version,

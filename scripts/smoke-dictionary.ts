@@ -224,6 +224,57 @@ async function main() {
     dictionaryStore.saveDictionary(chat._id, "user_alice", payload(3, "x".repeat(64 * 1024 + 1))),
   );
 
+  console.log("Legacy migration…");
+  // Pre-registry world: user has only the single legacy key, and the stored
+  // wrap carries no deviceId.
+  await usersStore.getOrCreateUserByClerkId("user_dave", { username: "dave" });
+  const chatD = await chatsStore.createGroupChat({
+    creatorId: "user_dave",
+    name: "Migrate",
+    memberIds: [],
+    access: "public",
+  });
+  const daveLegacyVersion = await usersStore.registerEncPublicKey("user_dave", "davepub");
+  check("dave legacy key at v1", daveLegacyVersion === 1, String(daveLegacyVersion));
+  const legacyWrap = {
+    userId: "user_dave",
+    deviceKeyVersion: daveLegacyVersion,
+    encKey: "wk",
+    iv: "wi",
+    authTag: "wt",
+    wrapPub: "wp",
+  };
+  const legacySaved = await dictionaryStore.saveDictionary(chatD._id, "user_dave", {
+    ciphertext: "mig",
+    iv: "iv1",
+    authTag: "tag1",
+    version: 1,
+    wraps: [legacyWrap],
+  });
+  check("pre-registry save ok (default slot)", legacySaved.version === 1);
+
+  // Upgrading: dave's device registers its own slot with THE SAME public
+  // key → must adopt the legacy version, not start over at 1→(already 1)
+  // …use a higher legacy version to prove adoption really copies it.
+  await usersStore.registerEncPublicKey("user_dave", "davepub"); // bump to v2
+  const adopted = await usersStore.registerDeviceKey("user_dave", "dave-phone", "davepub");
+  check("device adopts legacy key version", adopted === 2, String(adopted));
+
+  // Re-save with the SAME pre-registry wrap → transition rule accepts it as
+  // covering the adopted device.
+  const migrated = await dictionaryStore.saveDictionary(chatD._id, "user_dave", {
+    ciphertext: "mig2",
+    iv: "iv1",
+    authTag: "tag1",
+    version: 2,
+    wraps: [{ ...legacyWrap, deviceKeyVersion: 2 }],
+  });
+  check("legacy wrap covers adopted device on re-save", migrated.version === 2);
+
+  // A different key does NOT adopt — fresh slots start at v1.
+  const freshSlot = await usersStore.registerDeviceKey("user_dave", "dave-tab", "otherpub");
+  check("different key starts fresh at v1", freshSlot === 1, String(freshSlot));
+
   console.log(failures === 0 ? "\nAll smoke checks passed ✓" : `\n${failures} check(s) failed ✗`);
   process.exit(failures === 0 ? 0 : 1);
 }

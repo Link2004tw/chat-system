@@ -202,7 +202,25 @@ export class DictionaryStore {
       payload.wraps.map((w) => [`${w.userId}\u0000${w.deviceId ?? "default"}`, w]),
     );
     for (const p of participants) {
-      const wrap = wrapsByDevice.get(`${p.userId}\u0000${p.deviceId}`);
+      let wrap = wrapsByDevice.get(`${p.userId}\u0000${p.deviceId}`);
+      if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
+        // Transition rule: a deviceId-less wrap was made against the
+        // pre-registry user-level key. It covers a device that adopted that
+        // key (same public key → same version) so pre-registry dictionaries
+        // stay readable/savable right after the upgrade.
+        const legacy = wrapsByDevice.get(`${p.userId}\u0000default`);
+        if (
+          legacy &&
+          legacy.deviceId === undefined &&
+          p.deviceId !== "default" &&
+          legacy.deviceKeyVersion === p.encPublicKeyVersion
+        ) {
+          wrap = legacy;
+          console.info(
+            `[dictionary] chat ${chatId}: legacy wrap accepted for ${p.userId}/${p.deviceId} (v${p.encPublicKeyVersion})`,
+          );
+        }
+      }
       if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
         throw new DictionaryVersionConflictError(
           `dictionary.wraps must cover ${p.userId}/${p.deviceId} at their current device-key version`,
