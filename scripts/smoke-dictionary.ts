@@ -9,6 +9,7 @@ import "dotenv/config";
 import { dictionaryStore, type DictionaryPayload } from "../db/dictionary.store.js";
 import { usersStore } from "../db/users.store.js";
 import { chatsStore } from "../db/chats.store.js";
+import { couch } from "../db/couch.js";
 import { resetCouch } from "../db/couch-util.js";
 
 let failures = 0;
@@ -294,6 +295,43 @@ async function main() {
   );
   const erinNew = await usersStore.registerEncPublicKey("user_erin", "erinpubkey2");
   check("a different key still bumps to v2", erinNew === 2, String(erinNew));
+
+  console.log("DM without member docs…");
+  // A DM whose chat doc exists but whose chat_members docs are missing —
+  // loadParticipants must fall back to the chat-doc participant list.
+  // Fresh users so neither has per-device slots (legacy "default" only).
+  await usersStore.getOrCreateUserByClerkId("user_frank", { username: "frank" });
+  await usersStore.getOrCreateUserByClerkId("user_grace", { username: "grace" });
+  const dm = await chatsStore.getOrCreateDM("user_frank", "user_grace");
+  const frankV = await usersStore.registerEncPublicKey("user_frank", "frankpubkey");
+  const graceV = await usersStore.registerEncPublicKey("user_grace", "gracepubkey");
+  check("dm users registered at v1", frankV === 1 && graceV === 1);
+  const membersDb = couch().db.use("chat_members");
+  for (const u of ["user_frank", "user_grace"]) {
+    const doc = await membersDb.get(`${dm._id}:${u}`);
+    await membersDb.destroy(doc._id, doc._rev);
+  }
+  const dmContext = await dictionaryStore.getDictionary(dm._id, "user_frank");
+  check(
+    "memberless DM falls back to chat-doc participants",
+    dmContext.participants.length === 2,
+    JSON.stringify(dmContext.participants.map((p) => p.userId)),
+  );
+  await dictionaryStore.saveDictionary(dm._id, "user_frank", {
+    ciphertext: "dm",
+    iv: "iv1",
+    authTag: "tag1",
+    version: 1,
+    wraps: [
+      { userId: "user_frank", deviceKeyVersion: frankV, encKey: "k", iv: "i", authTag: "t", wrapPub: "p" },
+      { userId: "user_grace", deviceKeyVersion: graceV, encKey: "k", iv: "i", authTag: "t", wrapPub: "p" },
+    ],
+  });
+  const dmAfter = await dictionaryStore.getDictionary(dm._id, "user_grace");
+  check(
+    "memberless DM round-trips",
+    dmAfter.dictionary?.version === 1 && dmAfter.dictionary?.wraps.length === 2,
+  );
 
   console.log(failures === 0 ? "\nAll smoke checks passed ✓" : `\n${failures} check(s) failed ✗`);
   process.exit(failures === 0 ? 0 : 1);

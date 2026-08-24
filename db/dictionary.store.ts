@@ -76,6 +76,21 @@ const MEMBERS = "chat_members";
 const chats = () => couch().db.use(CHATS);
 const members = () => couch().db.use(MEMBERS);
 
+/**
+ * Chat membership including the DM edge case: a DM's doc ID is the sorted
+ * `clerkIdA_clerkIdB` dmKey, so when the member docs (and therefore the
+ * ChatView participants) are missing, membership can still be proven from
+ * the dmKey itself.
+ */
+function isChatMember(chat: { participants: { user: { userId: string } }[]; dmKey: string | null }, clerkId: string): boolean {
+  if (chat.participants.some((p) => p.user.userId === clerkId)) return true;
+  // dmKey is `<clerkIdA>_<clerkIdB>` (sorted); clerk ids may contain
+  // underscores, so match by delimiter-anchored prefix/suffix.
+  const dmKey = chat.dmKey;
+  if (typeof dmKey !== "string") return false;
+  return dmKey.startsWith(`${clerkId}_`) || dmKey.endsWith(`_${clerkId}`);
+}
+
 function validatePayload(payload: DictionaryPayload): void {
   if (!payload || typeof payload.ciphertext !== "string") {
     throw new Error("Dictionary payload is required");
@@ -114,11 +129,11 @@ export class DictionaryStore {
   async getDictionary(chatId: string, clerkUserId: string): Promise<DictionaryContext> {
     const chat = await chatsStore.getChatById(chatId);
     if (!chat) throw new Error("Chat not found");
-    if (!chatsStore.isUserInChat(chat, clerkUserId)) {
+    if (!isChatMember(chat, clerkUserId)) {
       throw new Error("You are not a member of this chat");
     }
 
-    const participants = await this.loadParticipants(chatId);
+    const participants = await this.loadParticipants(chatId, clerkUserId);
 
     const chatDoc = await chats()
       .get(chatId)
@@ -153,19 +168,47 @@ export class DictionaryStore {
   /**
    * All chat members expanded per registered device (one entry per member
    * device), so clients wrap the chat key for every device individually.
-   * Members whose keys aren't registered yet are omitted.
+   * Members whose keys aren't registered yet are omitted. Falls back to
+   * the chat doc's participant list when no member docs exist (defensive
+   * for DMs created before the member-doc era).
    */
-  async loadParticipants(chatId: string): Promise<DictionaryContext["participants"]> {
+  async loadParticipants(chatId: string, clerkUserId?: string): Promise<DictionaryContext["participants"]> {
     // Members via `_all_docs` range scan on the `chatId:` doc-id prefix.
     const memberRes = await members().list({
       startkey: `${chatId}:`,
       endkey: `${chatId}:\ufff0`,
       include_docs: true,
     });
+    let memberIds = memberRes.rows
+      .filter((row) => row.doc)
+      .map((row) => parseDoc(MemberDocSchema, row.doc, MEMBERS, row.id).userId);
+    if (memberIds.length === 0) {
+      // No member docs (defensive: DMs created before the member-doc era).
+      // The ChatView participants derive from those same docs, so when they
+      // are empty too, reconstruct membership from the dmKey + caller.
+      const chat = await chatsStore.getChatById(chatId).catch(() => null);
+      memberIds = chat?.participants.map((p) => p.user.userId.toString()) ?? [];
+      const dmKey = chat?.dmKey;
+      if (
+        memberIds.length === 0 &&
+        chat &&
+        typeof dmKey === "string" &&
+        clerkUserId != null &&
+        (dmKey.startsWith(`${clerkUserId}_`) || dmKey.endsWith(`_${clerkUserId}`))
+      ) {
+        const other = dmKey.startsWith(`${clerkUserId}_`)
+          ? dmKey.slice(clerkUserId.length + 1)
+          : dmKey.slice(0, dmKey.length - clerkUserId.length - 1);
+        memberIds = [clerkUserId, other];
+      }
+      if (memberIds.length > 0) {
+        console.info(
+          `[dictionary] chat ${chatId}: no member docs — reconstructed ${memberIds.length} participants`,
+        );
+      }
+    }
     const participants: DictionaryContext["participants"] = [];
-    for (const row of memberRes.rows) {
-      if (!row.doc) continue;
-      const userId = parseDoc(MemberDocSchema, row.doc, MEMBERS, row.id).userId;
+    for (const userId of memberIds) {
       const user = await usersStore.getUserByClerkId(userId);
       if (!user) continue;
       const username = user.username ?? "";
@@ -204,11 +247,11 @@ export class DictionaryStore {
 
     const chat = await chatsStore.getChatById(chatId);
     if (!chat) throw new Error("Chat not found");
-    if (!chatsStore.isUserInChat(chat, clerkUserId)) {
+    if (!isChatMember(chat, clerkUserId)) {
       throw new Error("You are not a member of this chat");
     }
 
-    const participants = await this.loadParticipants(chatId);
+    const participants = await this.loadParticipants(chatId, clerkUserId);
     // Wraps are keyed (userId, deviceId); missing deviceId = legacy
     // "default" slot.
     const wrapsByDevice = new Map(
