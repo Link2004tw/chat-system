@@ -255,11 +255,14 @@ async function main() {
   check("pre-registry save ok (default slot)", legacySaved.version === 1);
 
   // Upgrading: dave's device registers its own slot with THE SAME public
-  // key → must adopt the legacy version, not start over at 1→(already 1)
-  // …use a higher legacy version to prove adoption really copies it.
-  await usersStore.registerEncPublicKey("user_dave", "davepub"); // bump to v2
+  // key → must adopt the legacy version, not start over at 1. Get the
+  // legacy key to v3 (via a temporary different key and back) so adoption
+  // provably copies the version instead of coinciding with a fresh slot.
+  await usersStore.registerEncPublicKey("user_dave", "dave-tmp"); // v2 (different key)
+  const daveLegacyV3 = await usersStore.registerEncPublicKey("user_dave", "davepub"); // v3 (back)
+  check("dave legacy key back at v3", daveLegacyV3 === 3, String(daveLegacyV3));
   const adopted = await usersStore.registerDeviceKey("user_dave", "dave-phone", "davepub");
-  check("device adopts legacy key version", adopted === 2, String(adopted));
+  check("device adopts legacy key version", adopted === 3, String(adopted));
 
   // Re-save with the SAME pre-registry wrap → transition rule accepts it as
   // covering the adopted device.
@@ -268,13 +271,29 @@ async function main() {
     iv: "iv1",
     authTag: "tag1",
     version: 2,
-    wraps: [{ ...legacyWrap, deviceKeyVersion: 2 }],
+    wraps: [{ ...legacyWrap, deviceKeyVersion: 3 }],
   });
   check("legacy wrap covers adopted device on re-save", migrated.version === 2);
 
   // A different key does NOT adopt — fresh slots start at v1.
   const freshSlot = await usersStore.registerDeviceKey("user_dave", "dave-tab", "otherpub");
   check("different key starts fresh at v1", freshSlot === 1, String(freshSlot));
+
+  console.log("Legacy key stability…");
+  // Re-registering the IDENTICAL key must not bump the version — old-build
+  // devices re-register on every load, and bumping would churn other
+  // members' wraps into 422s.
+  await usersStore.getOrCreateUserByClerkId("user_erin", { username: "erin" });
+  const erinV1 = await usersStore.registerEncPublicKey("user_erin", "erinpubkey");
+  check("erin legacy key at v1", erinV1 === 1, String(erinV1));
+  const erinAgain = await usersStore.registerEncPublicKey("user_erin", "erinpubkey");
+  check(
+    "identical key re-registration keeps v1",
+    erinAgain === 1,
+    String(erinAgain),
+  );
+  const erinNew = await usersStore.registerEncPublicKey("user_erin", "erinpubkey2");
+  check("a different key still bumps to v2", erinNew === 2, String(erinNew));
 
   console.log(failures === 0 ? "\nAll smoke checks passed ✓" : `\n${failures} check(s) failed ✗`);
   process.exit(failures === 0 ? 0 : 1);

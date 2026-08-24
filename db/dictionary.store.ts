@@ -235,6 +235,12 @@ export class DictionaryStore {
         }
       }
       if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
+        console.info(
+          `[dictionary] chat ${chatId}: coverage miss ${p.userId}/${p.deviceId} ` +
+            `expected v${p.encPublicKeyVersion}, client sent ` +
+            `${wrap ? `v${wrap.deviceKeyVersion}` : "nothing"} ` +
+            `(participants=${participants.length}, wraps=${payload.wraps.length})`,
+        );
         throw new DictionaryCoverageError(
           `dictionary.wraps must cover ${p.userId}/${p.deviceId} at their current device-key version`,
         );

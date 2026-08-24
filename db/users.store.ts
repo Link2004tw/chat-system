@@ -374,15 +374,27 @@ export class UsersStore {
     });
   }
 
-  /** Registers the device public key for the dictionary, bumping the version. */
+  /** Registers the device public key for the dictionary, bumping the
+   * version. Re-registering the IDENTICAL key is a no-op returning the
+   * current version — old-build devices re-register on every load, and
+   * bumping then would churn the version out from under other members'
+   * wraps (coverage 422s for everyone sharing a chat with them). */
   async registerEncPublicKey(clerkId: string, encPublicKey: string): Promise<number> {
     const doc = await users()
       .get(clerkId)
       .catch((e) => (isNotFound(e) ? null : Promise.reject(e)));
     if (!doc) throw new Error("User not found");
-    const version = parseDoc(CouchUserSchema, doc, USERS, clerkId).encPublicKeyVersion + 1;
+    const current = parseDoc(CouchUserSchema, doc, USERS, clerkId);
+    const key = encPublicKey.trim();
+    if (current.encPublicKey && current.encPublicKey === key) {
+      console.info(
+        `[device-keys] ${clerkId}: identical legacy key re-registered — keeping v${current.encPublicKeyVersion}`,
+      );
+      return current.encPublicKeyVersion;
+    }
+    const version = current.encPublicKeyVersion + 1;
     await this.retryRmw(clerkId, {
-      encPublicKey: encPublicKey.trim(),
+      encPublicKey: key,
       encPublicKeyVersion: version,
       updatedAt: new Date().toISOString(),
     });
