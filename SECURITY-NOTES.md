@@ -67,3 +67,22 @@ we consciously accept:
    opening the dictionary on one device never stales another's wraps.
    Users who only ever had the legacy single user-level key map to the
    `"default"` device slot until they re-register per-device.
+
+5. **Passphrase-locked dictionaries ("locked-v1") trade wrap security for
+   shareability.** A locked dictionary replaces the device-key wraps with a
+   single AES key derived from a shared passphrase (PBKDF2-HMAC-SHA256,
+   client-chosen salt + iteration count, validated server-side to sane
+   bounds). Consequences we consciously accept:
+   - **Passphrase strength IS the security.** There is no attempt limiting
+     (offline brute force is always possible against a fetched blob) and no
+     server-side rate limit that could help — the server never sees the
+     passphrase.
+   - **Anyone with the blob can try passphrases**, and any member can PUT a
+     re-encrypted blob (risk 1 above). The lock gates *display* and casual
+     sharing, not a determined member.
+   - **Owner reset without the old key is allowed by design** (authority =
+     membership/admin, not the secret): it re-seals the dictionary with
+     empty entries at a higher version, so old ciphertext remains on old
+     versions only insofar as CouchDB keeps revisions.
+   - KDF parameters (salt, iterations) are public by design; clients must
+     treat them as untrusted input and enforce their own iteration floors.
