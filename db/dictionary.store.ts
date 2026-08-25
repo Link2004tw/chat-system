@@ -13,7 +13,7 @@
 import { couch } from "./couch.js";
 import * as cache from "./cache.js";
 import { isConflict } from "./db-util.js";
-import type { DictionaryPayload, DictionaryWrap, StoredDictionary } from "./schema.js";
+import type { DictionaryKdf, DictionaryPayload, DictionaryWrap, StoredDictionary } from "./schema.js";
 import { ChatDocSchema, MemberDocSchema, isNotFound, parseDoc } from "./schema.js";
 import { chatsStore } from "./chats.store.js";
 import { usersStore } from "./users.store.js";
@@ -25,6 +25,15 @@ export type { DictionaryPayload, DictionaryWrap } from "./schema.js";
 const MAX_DICTIONARY_BLOB = 64 * 1024; // ciphertext blob (base64)
 const MAX_WRAP_BLOB = 1024; // single wrapped key (base64)
 const MAX_WRAPS = 100; // members per chat
+const MIN_KDF_ITERATIONS = 50_000;
+const MAX_KDF_ITERATIONS = 10_000_000;
+
+/** Whether [payload] is a passphrase-locked ("locked-v1") dictionary. */
+export function isLockedPayload(
+  payload: DictionaryPayload,
+): payload is Extract<DictionaryPayload, { format: "locked-v1" }> {
+  return "format" in payload && payload.format === "locked-v1";
+}
 
 /**
  * Thrown when a dictionary save races another save and its version is no
@@ -58,6 +67,9 @@ export interface DictionaryContext {
     authTag: string;
     version: number;
     wraps: DictionaryWrap[];
+    /** Present only for passphrase-locked ("locked-v1") dictionaries. */
+    format?: "locked-v1";
+    kdf?: DictionaryKdf;
   } | null;
   participants: {
     userId: string;
@@ -101,6 +113,22 @@ function validatePayload(payload: DictionaryPayload): void {
   if (!payload.version || !Number.isInteger(payload.version) || payload.version < 1) {
     throw new Error("dictionary.version must be a positive integer");
   }
+  if (isLockedPayload(payload)) {
+    const { kdf } = payload;
+    if (
+      !kdf ||
+      kdf.alg !== "pbkdf2-sha256" ||
+      typeof kdf.salt !== "string" ||
+      kdf.salt.length === 0 ||
+      kdf.salt.length > 256 ||
+      !Number.isInteger(kdf.iterations) ||
+      kdf.iterations < MIN_KDF_ITERATIONS ||
+      kdf.iterations > MAX_KDF_ITERATIONS
+    ) {
+      throw new Error("Invalid dictionary lock KDF parameters");
+    }
+    return;
+  }
   if (!Array.isArray(payload.wraps) || payload.wraps.length > MAX_WRAPS) {
     throw new Error("dictionary.wraps must be an array");
   }
@@ -142,6 +170,21 @@ export class DictionaryStore {
     const d = parseDoc(ChatDocSchema, chatDoc, CHATS, chatId);
     const dict = d.dictionary;
     if (!dict) return { dictionary: null, participants };
+
+    if ("format" in dict && dict.format === "locked-v1") {
+      return {
+        dictionary: {
+          ciphertext: dict.ciphertext,
+          iv: dict.iv,
+          authTag: dict.authTag,
+          version: dict.version,
+          wraps: [],
+          format: dict.format,
+          kdf: dict.kdf,
+        },
+        participants,
+      };
+    }
 
     const wraps = ((d.dictionaryWraps ?? []) as DictionaryWrap[]).map((w) => ({
       userId: w.userId,
@@ -252,59 +295,76 @@ export class DictionaryStore {
     }
 
     const participants = await this.loadParticipants(chatId, clerkUserId);
-    // Wraps are keyed (userId, deviceId); missing deviceId = legacy
-    // "default" slot.
+
+    const locked = isLockedPayload(payload);
+
+    // Wrap coverage applies only to legacy (chat-key wrapped) payloads: a
+    // locked dictionary grants access purely via the passphrase, so there
+    // is nothing to wrap and no coverage to prove.
     const wrapsByDevice = new Map(
-      payload.wraps.map((w) => [`${w.userId}\u0000${w.deviceId ?? "default"}`, w]),
+      (!locked ? payload.wraps : []).map((w) => [`${w.userId}\u0000${w.deviceId ?? "default"}`, w]),
     );
-    for (const p of participants) {
-      let wrap = wrapsByDevice.get(`${p.userId}\u0000${p.deviceId}`);
-      if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
-        // Transition rule: a deviceId-less wrap was made against the
-        // pre-registry user-level key. It covers a device that adopted that
-        // key (same public key → same version) so pre-registry dictionaries
-        // stay readable/savable right after the upgrade.
-        const legacy = wrapsByDevice.get(`${p.userId}\u0000default`);
-        if (
-          legacy &&
-          legacy.deviceId === undefined &&
-          p.deviceId !== "default" &&
-          legacy.deviceKeyVersion === p.encPublicKeyVersion
-        ) {
-          wrap = legacy;
+    if (!locked) {
+      for (const p of participants) {
+        let wrap = wrapsByDevice.get(`${p.userId}\u0000${p.deviceId}`);
+        if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
+          // Transition rule: a deviceId-less wrap was made against the
+          // pre-registry user-level key. It covers a device that adopted that
+          // key (same public key → same version) so pre-registry dictionaries
+          // stay readable/savable right after the upgrade.
+          const legacy = wrapsByDevice.get(`${p.userId}\u0000default`);
+          if (
+            legacy &&
+            legacy.deviceId === undefined &&
+            p.deviceId !== "default" &&
+            legacy.deviceKeyVersion === p.encPublicKeyVersion
+          ) {
+            wrap = legacy;
+            console.info(
+              `[dictionary] chat ${chatId}: legacy wrap accepted for ${p.userId}/${p.deviceId} (v${p.encPublicKeyVersion})`,
+            );
+          }
+        }
+        if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
           console.info(
-            `[dictionary] chat ${chatId}: legacy wrap accepted for ${p.userId}/${p.deviceId} (v${p.encPublicKeyVersion})`,
+            `[dictionary] chat ${chatId}: coverage miss ${p.userId}/${p.deviceId} ` +
+              `expected v${p.encPublicKeyVersion}, client sent ` +
+              `${wrap ? `v${wrap.deviceKeyVersion}` : "nothing"} ` +
+              `(participants=${participants.length}, wraps=${payload.wraps.length})`,
+          );
+          throw new DictionaryCoverageError(
+            `dictionary.wraps must cover ${p.userId}/${p.deviceId} at their current device-key version`,
           );
         }
       }
-      if (!wrap || wrap.deviceKeyVersion !== p.encPublicKeyVersion) {
-        console.info(
-          `[dictionary] chat ${chatId}: coverage miss ${p.userId}/${p.deviceId} ` +
-            `expected v${p.encPublicKeyVersion}, client sent ` +
-            `${wrap ? `v${wrap.deviceKeyVersion}` : "nothing"} ` +
-            `(participants=${participants.length}, wraps=${payload.wraps.length})`,
-        );
-        throw new DictionaryCoverageError(
-          `dictionary.wraps must cover ${p.userId}/${p.deviceId} at their current device-key version`,
-        );
-      }
     }
 
-    const dictionary: StoredDictionary = {
-      ciphertext: payload.ciphertext,
-      iv: payload.iv,
-      authTag: payload.authTag,
-      version: payload.version,
-    };
-    const dictionaryWraps = payload.wraps.map((w) => ({
-      userId: w.userId,
-      ...(w.deviceId !== undefined ? { deviceId: w.deviceId } : {}),
-      deviceKeyVersion: w.deviceKeyVersion,
-      encKey: w.encKey,
-      iv: w.iv,
-      authTag: w.authTag,
-      wrapPub: w.wrapPub,
-    }));
+    const dictionary: StoredDictionary = locked
+      ? {
+          ciphertext: payload.ciphertext,
+          iv: payload.iv,
+          authTag: payload.authTag,
+          version: payload.version,
+          format: payload.format,
+          kdf: payload.kdf,
+        }
+      : {
+          ciphertext: payload.ciphertext,
+          iv: payload.iv,
+          authTag: payload.authTag,
+          version: payload.version,
+        };
+    const dictionaryWraps = locked
+      ? undefined
+      : payload.wraps.map((w) => ({
+          userId: w.userId,
+          ...(w.deviceId !== undefined ? { deviceId: w.deviceId } : {}),
+          deviceKeyVersion: w.deviceKeyVersion,
+          encKey: w.encKey,
+          iv: w.iv,
+          authTag: w.authTag,
+          wrapPub: w.wrapPub,
+        }));
 
     for (let attempt = 0; attempt < 3; attempt++) {
       const chatDoc = await chats()
@@ -319,15 +379,18 @@ export class DictionaryStore {
         );
       }
       try {
-        await chats().insert(
-          {
-            ...r,
-            dictionary,
-            dictionaryWraps,
-            updatedAt: new Date().toISOString(),
-          } as Record<string, unknown>,
-          chatId,
-        );
+        const doc = { ...r, dictionary, updatedAt: new Date().toISOString() } as Record<
+          string,
+          unknown
+        >;
+        if (locked) {
+          // A locked dictionary has no wraps — drop any stale set left over
+          // from the chat's legacy era instead of carrying it forward.
+          delete doc.dictionaryWraps;
+        } else {
+          doc.dictionaryWraps = dictionaryWraps;
+        }
+        await chats().insert(doc, chatId);
         // The dictionary lives on the chat doc (updatedAt changed too).
         await cache.invalidateChat(chatId);
         return { version: payload.version };

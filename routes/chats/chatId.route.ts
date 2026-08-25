@@ -214,7 +214,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
   // are unaffected — self-mute suppresses push only.
   app.put<{ Params: { chatId: string } }>("/mute-me", async (request, reply) => {
     const { chatId } = request.params;
-    const clerkUserId = request.userId!;
+    const clerkUserId = await getCurrentUserId(request);
     const chat = await chatsStore.getChatById(chatId);
     if (!chat) throw app.httpErrors.notFound("Chat not found");
     if (!chat.participants.some((p) => p.user.userId === clerkUserId)) {
@@ -231,7 +231,7 @@ export default async function chatIdRoutes(app: FastifyInstance) {
 
   app.delete<{ Params: { chatId: string } }>("/mute-me", async (request, reply) => {
     const { chatId } = request.params;
-    const clerkUserId = request.userId!;
+    const clerkUserId = await getCurrentUserId(request);
     const chat = await chatsStore.getChatById(chatId);
     if (!chat) throw app.httpErrors.notFound("Chat not found");
     if (!chat.participants.some((p) => p.user.userId === clerkUserId)) {

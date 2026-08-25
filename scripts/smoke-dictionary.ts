@@ -6,11 +6,13 @@
 
 import "dotenv/config";
 
-import { dictionaryStore, type DictionaryPayload } from "../db/dictionary.store.js";
+import { dictionaryStore, type DictionaryContext } from "../db/dictionary.store.js";
 import { usersStore } from "../db/users.store.js";
 import { chatsStore } from "../db/chats.store.js";
 import { couch } from "../db/couch.js";
 import { resetCouch } from "../db/couch-util.js";
+
+type LegacyPayload = Extract<DictionaryContext["dictionary"], { wraps: unknown }>;
 
 let failures = 0;
 
@@ -46,7 +48,7 @@ async function expectErrorType(
   }
 }
 
-function payload(version: number, ciphertext = "abc"): DictionaryPayload {
+function payload(version: number, ciphertext = "abc"): LegacyPayload {
   return {
     ciphertext,
     iv: "iv1",
@@ -57,7 +59,7 @@ function payload(version: number, ciphertext = "abc"): DictionaryPayload {
 }
 
 /** A wrap for bob at his CURRENT registered key version (coverage-valid). */
-function bobWrap(): DictionaryPayload["wraps"][number] {
+function bobWrap(): LegacyPayload["wraps"][number] {
   return {
     userId: "user_bob",
     // usersStore is read fresh in main(); kept in sync via setBobVersion().
@@ -66,6 +68,18 @@ function bobWrap(): DictionaryPayload["wraps"][number] {
     iv: "wiv",
     authTag: "wtag",
     wrapPub: "wpub",
+  };
+}
+
+/** A minimal passphrase-locked ("locked-v1") payload. */
+function lockedPayload(version: number, ciphertext = "locked"): any {
+  return {
+    ciphertext,
+    iv: "liv",
+    authTag: "ltag",
+    version,
+    format: "locked-v1",
+    kdf: { alg: "pbkdf2-sha256", salt: "c2FsdHNhbHRzYWx0c2FsdA==", iterations: 600000 },
   };
 }
 
@@ -331,6 +345,77 @@ async function main() {
   check(
     "memberless DM round-trips",
     dmAfter.dictionary?.version === 1 && dmAfter.dictionary?.wraps.length === 2,
+  );
+
+  console.log("Passphrase-locked dictionaries (locked-v1)…");
+  // A locked dictionary carries KDF metadata instead of wraps: access is
+  // proven by possessing the passphrase, so no wrap coverage exists.
+  await usersStore.getOrCreateUserByClerkId("user_hank", { username: "hank" });
+  const chatL = await chatsStore.createGroupChat({
+    creatorId: "user_alice",
+    name: "Locked",
+    memberIds: ["user_bob"],
+    access: "protected",
+  });
+  const lockSaved = await dictionaryStore.saveDictionary(
+    chatL._id,
+    "user_alice",
+    lockedPayload(1),
+  );
+  check("locked save ok without wraps", lockSaved.version === 1);
+  const lockRead = await dictionaryStore.getDictionary(chatL._id, "user_bob");
+  check(
+    "locked format + kdf round-trip",
+    lockRead.dictionary?.format === "locked-v1" &&
+      lockRead.dictionary?.kdf?.alg === "pbkdf2-sha256" &&
+      typeof lockRead.dictionary?.kdf?.salt === "string" &&
+      lockRead.dictionary?.kdf.iterations === 600000,
+    JSON.stringify(lockRead.dictionary),
+  );
+  check("locked dictionary reports no wraps", lockRead.dictionary?.wraps.length === 0);
+  // Version rules are identical to legacy dictionaries.
+  await expectErrorType(
+    "locked same version rejected as conflict",
+    "DictionaryVersionConflictError",
+    () => dictionaryStore.saveDictionary(chatL._id, "user_alice", lockedPayload(1)),
+  );
+  const lockRekey = await dictionaryStore.saveDictionary(
+    chatL._id,
+    "user_bob",
+    lockedPayload(2, "rekeyed"),
+  );
+  check("member can re-key a locked dictionary", lockRekey.version === 2);
+  await expectErrorType(
+    "invalid kdf alg rejected",
+    "Error",
+    () =>
+      dictionaryStore.saveDictionary(chatL._id, "user_alice", {
+        ...lockedPayload(3),
+        kdf: { alg: "argon2", salt: "salt", iterations: 600000 },
+      }),
+  );
+  await expectErrorType(
+    "too-few kdf iterations rejected",
+    "Error",
+    () =>
+      dictionaryStore.saveDictionary(chatL._id, "user_alice", {
+        ...lockedPayload(3),
+        kdf: { alg: "pbkdf2-sha256", salt: "salt", iterations: 100 },
+      }),
+  );
+  await expectError("locked oversize blob rejected", () =>
+    dictionaryStore.saveDictionary(chatL._id, "user_alice", {
+      ...lockedPayload(3, "x".repeat(64 * 1024 + 1)),
+    }),
+  );
+  // Legacy and locked dictionaries coexist across chats — the earlier
+  // sections' chats stay readable after all of the above.
+  const legacyStillOk = await dictionaryStore.getDictionary(chat._id, "user_alice");
+  check(
+    "legacy dictionary untouched alongside locked one",
+    legacyStillOk.dictionary?.version === 5 &&
+      legacyStillOk.dictionary?.wraps.length === 2,
+    JSON.stringify(legacyStillOk.dictionary?.wraps),
   );
 
   console.log(failures === 0 ? "\nAll smoke checks passed ✓" : `\n${failures} check(s) failed ✗`);

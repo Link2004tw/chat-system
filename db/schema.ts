@@ -90,27 +90,69 @@ export const DeviceKeySchema = z
   })
   .strict();
 
-/** The wire payload (input to saveDictionary / output of getDictionary). */
-export const DictionaryPayloadSchema = z
+/** KDF parameters of a passphrase-locked dictionary ("locked-v1"). The
+ * salt and iteration count are public by design — secrecy lives entirely
+ * in the passphrase. */
+export const DictionaryKdfSchema = z
   .object({
-    ciphertext: z.string(),
-    iv: z.string(),
-    authTag: z.string(),
-    version: z.number(),
-    wraps: z.array(DictionaryWrapSchema),
+    alg: z.literal("pbkdf2-sha256"),
+    /** Base64 salt (16 random bytes from the client). */
+    salt: z.string(),
+    iterations: z.number(),
   })
   .strict();
 
-/** What's stored on the chat doc — `saveDictionary` splits the payload,
- * keeping `wraps` in `dictionaryWraps` and re-joining on read. */
-export const StoredDictionarySchema = z
-  .object({
-    ciphertext: z.string(),
-    iv: z.string(),
-    authTag: z.string(),
-    version: z.number(),
-  })
-  .strict();
+/**
+ * Two dictionary formats share the wire/storage shape:
+ * - legacy: AES blob under a wrapped shared chat key (`wraps` required).
+ * - "locked-v1": AES blob under a passphrase-derived key (`format` + `kdf`
+ *   set, no wraps — possession of the passphrase IS access).
+ */
+export const DictionaryPayloadSchema = z.union([
+  z
+    .object({
+      ciphertext: z.string(),
+      iv: z.string(),
+      authTag: z.string(),
+      version: z.number(),
+      wraps: z.array(DictionaryWrapSchema),
+    })
+    .strict(),
+  z
+    .object({
+      ciphertext: z.string(),
+      iv: z.string(),
+      authTag: z.string(),
+      version: z.number(),
+      format: z.literal("locked-v1"),
+      kdf: DictionaryKdfSchema,
+    })
+    .strict(),
+]);
+
+/** What's stored on the chat doc — `saveDictionary` splits the legacy
+ * payload, keeping `wraps` in `dictionaryWraps` and re-joining on read;
+ * locked payloads carry their KDF metadata inline and have no wraps. */
+export const StoredDictionarySchema = z.union([
+  z
+    .object({
+      ciphertext: z.string(),
+      iv: z.string(),
+      authTag: z.string(),
+      version: z.number(),
+    })
+    .strict(),
+  z
+    .object({
+      ciphertext: z.string(),
+      iv: z.string(),
+      authTag: z.string(),
+      version: z.number(),
+      format: z.literal("locked-v1"),
+      kdf: DictionaryKdfSchema,
+    })
+    .strict(),
+]);
 
 /** `chat_users` doc (doc id = Clerk user id). */
 export const CouchUserSchema = z
@@ -269,6 +311,8 @@ export type FriendRequestDoc = z.infer<typeof FriendRequestDocSchema>;
 export type JoinRequestDoc = z.infer<typeof JoinRequestDocSchema>;
 /** A dictionary wrap entry (`chat_doc.dictionaryWraps`). */
 export type DictionaryWrap = z.infer<typeof DictionaryWrapSchema>;
+/** KDF parameters of a passphrase-locked dictionary. */
+export type DictionaryKdf = z.infer<typeof DictionaryKdfSchema>;
 /** The wire payload (saveDictionary input / getDictionary output). */
 export type DictionaryPayload = z.infer<typeof DictionaryPayloadSchema>;
 /** The dictionary blob stored on the chat doc (wraps live separately). */
