@@ -39,6 +39,9 @@ export interface ChatParticipantView {
   };
   role: MemberRole;
   mutedUntil: string | null;
+  /** Self-mute expiry (notifications-only mute); null = not muted. */
+  selfMutedUntil: string | null;
+  /** Computed convenience flag: self-mute active right now. */
   mutedByUser: boolean;
   lastReadMessage: string | null;
   lastReadAt: string | null;
@@ -70,6 +73,13 @@ const members = () => couch().db.use(MEMBERS);
 
 function dmKeyFor(a: string, b: string): string {
   return [a, b].sort().join("_");
+}
+
+/** True when a self-mute expiry timestamp is set and still in the future. */
+function isSelfMutedNow(until: string | null | undefined): boolean {
+  if (!until) return false;
+  const t = Date.parse(until);
+  return Number.isFinite(t) && t > Date.now();
 }
 
 /** Reads the chat doc, or null. */
@@ -127,7 +137,8 @@ export class ChatsStore {
         },
         role: m.role,
         mutedUntil: m.mutedUntil,
-        mutedByUser: m.mutedByUser ?? false,
+        selfMutedUntil: m.selfMutedUntil ?? null,
+        mutedByUser: isSelfMutedNow(m.selfMutedUntil),
         lastReadMessage: m.lastReadMessage,
         lastReadAt: m.lastReadAt,
       });
@@ -695,7 +706,8 @@ export class ChatsStore {
         mentionedCount: await this.getUnreadMentionedCountForUser(chat._id, clerkId),
         updatedAt: chat.updatedAt,
         lastMessage: null,
-        mutedByUser: self?.mutedByUser ?? false,
+        mutedByUser: isSelfMutedNow(self?.selfMutedUntil),
+        selfMutedUntil: self?.selfMutedUntil ?? null,
       };
 
       if (chat.lastMessage) {
@@ -935,14 +947,14 @@ export class ChatsStore {
   }
 
   /**
-   * Flips the per-user self-mute flag (`mutedByUser`) on a member doc.
-   * Returns the new boolean value. Invalidates the ChatView cache.
+   * Sets the per-user self-mute expiry (`selfMutedUntil`) on a member doc.
+   * Null clears the mute. Invalidates the ChatView cache.
    */
-  async setMutedByUser(
+  async setSelfMuted(
     chatId: string,
     clerkUserId: string,
-    muted: boolean,
-  ): Promise<boolean> {
+    selfMutedUntil: string | null,
+  ): Promise<string | null> {
     const memberId = `${chatId}:${clerkUserId}`;
     await retryOnConflict(`member ${memberId}`, async () => {
       const doc = await members()
@@ -952,13 +964,13 @@ export class ChatsStore {
       await members().insert(
         {
           ...asRecord(doc),
-          mutedByUser: muted,
+          selfMutedUntil,
         } as Record<string, unknown>,
         memberId,
       );
     });
     await cache.invalidateChat(chatId);
-    return muted;
+    return selfMutedUntil;
   }
 
   /** Updates access + optional invite code (admin only). */

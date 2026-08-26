@@ -217,7 +217,11 @@ export const MemberDocSchema = z
     userId: z.string(),
     role: MemberRole,
     mutedUntil: z.string().nullable(),
-    mutedByUser: z.boolean().default(false),
+    // Self-mute expiry ("notifications only" mute). Null/absent = not muted.
+    selfMutedUntil: z.string().nullable().default(null),
+    // Deprecated pre-duration flag on legacy docs; kept optional so old
+    // member docs still parse. New code reads only `selfMutedUntil`.
+    mutedByUser: z.boolean().optional(),
     lastReadMessage: z.string().nullable(),
     lastReadAt: z.string().nullable(),
     joinedAt: z.string(),

@@ -49,20 +49,31 @@ async function main() {
   console.log("✓ unmuted → allowed");
 
   // ── Self-mute round-trip + ChatView data shape ──
-  const smBefore = await chatsStore.setMutedByUser(chatId, B, true);
-  if (smBefore !== true) throw new Error("setMutedByUser true failed");
+  const future = new Date(Date.now() + 8 * 3600e3).toISOString();
+  const smBefore = await chatsStore.setSelfMuted(chatId, B, future);
+  if (smBefore !== future) throw new Error("setSelfMuted future failed");
   const viewMuted = await chatsStore.getChatById(chatId);
   const bParticipant = viewMuted?.participants.find((p) => p.user.userId === B);
   if (!bParticipant) throw new Error("B not found in participants");
-  if (bParticipant.mutedByUser !== true) throw new Error("ChatView mutedByUser should be true");
-  console.log("✓ self-mute true → ChatView reflects mutedByUser=true");
+  if (bParticipant.selfMutedUntil !== future) throw new Error("ChatView selfMutedUntil mismatch");
+  if (bParticipant.mutedByUser !== true) throw new Error("ChatView computed mutedByUser should be true");
+  console.log("✓ self-mute 8h → ChatView reflects mutedByUser=true, selfMutedUntil set");
 
-  const smAfter = await chatsStore.setMutedByUser(chatId, B, false);
-  if (smAfter !== false) throw new Error("setMutedByUser false failed");
+  // ── Expired self-mute computes to false ──
+  const past = new Date(Date.now() - 1000).toISOString();
+  await chatsStore.setSelfMuted(chatId, B, past);
+  const viewExpired = await chatsStore.getChatById(chatId);
+  const bExpired = viewExpired?.participants.find((p) => p.user.userId === B);
+  if (bExpired?.mutedByUser !== false) throw new Error("expired self-mute should compute mutedByUser=false");
+  console.log("✓ expired self-mute → ChatView mutedByUser=false");
+
+  const smAfter = await chatsStore.setSelfMuted(chatId, B, null);
+  if (smAfter !== null) throw new Error("setSelfMuted null failed");
   const viewUnmuted = await chatsStore.getChatById(chatId);
   const bAfter = viewUnmuted?.participants.find((p) => p.user.userId === B);
   if (bAfter?.mutedByUser !== false) throw new Error("ChatView mutedByUser should be false");
-  console.log("✓ self-mute false → ChatView reflects mutedByUser=false");
+  if (bAfter?.selfMutedUntil !== null) throw new Error("selfMutedUntil should be cleared");
+  console.log("✓ self-unmute → mutedByUser=false, selfMutedUntil cleared");
 
   // ── Mute Carol then unmute ──
   await chatsStore.setMemberMuted(chatId, C, new Date(Date.now() + 8 * 3600e3).toISOString());

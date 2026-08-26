@@ -126,6 +126,7 @@ interface RoomUpdate {
     inviteCode?: string;
     pictureUrl?: string;
     mutedByUser?: boolean;
+    selfMutedUntil?: string | null;
     roleChanged?: { userId: string; role: "admin" | "member" };
     memberMuted?: { userId: string; mutedUntil: string };
     memberUnmuted?: { userId: string };

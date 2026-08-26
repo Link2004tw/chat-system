@@ -208,26 +208,43 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     },
   );
 
-  // ── Self-mute: per-user toggle (any member, any access type) ────────
-  // Broadcasts `room-update { mutedByUser }` to SELF only so other open
-  // clients on the same account refresh the input state. Other room members
-  // are unaffected — self-mute suppresses push only.
-  app.put<{ Params: { chatId: string } }>("/mute-me", async (request, reply) => {
-    const { chatId } = request.params;
-    const clerkUserId = await getCurrentUserId(request);
-    const chat = await chatsStore.getChatById(chatId);
-    if (!chat) throw app.httpErrors.notFound("Chat not found");
-    if (!chat.participants.some((p) => p.user.userId === clerkUserId)) {
-      throw app.httpErrors.forbidden("Not a member");
-    }
-    const mutedByUser = await chatsStore.setMutedByUser(chatId, clerkUserId, true);
-    app.broadcastToUser(clerkUserId, {
-      type: "room-update",
-      chatId,
-      updates: { mutedByUser },
-    });
-    return reply.send({ success: true, mutedByUser });
-  });
+  // ── Self-mute: per-user notification mute (any member, any access) ───
+  // Duration-based (8h / 1d / 1w / forever). Broadcasts `room-update
+  // { mutedByUser, selfMutedUntil }` to SELF only so other open clients on
+  // the same account refresh their bell state. Other members are unaffected
+  // — self-mute suppresses push only, never reading/sending.
+  const SELF_MUTE_DURATIONS_MS = {
+    "8h": 8 * 3600e3,
+    "1d": 24 * 3600e3,
+    "1w": 7 * 24 * 3600e3,
+    forever: foreverMs,
+  } as const;
+
+  app.put<{ Params: { chatId: string }; Body: { duration?: keyof typeof SELF_MUTE_DURATIONS_MS } }>(
+    "/mute-me",
+    async (request, reply) => {
+      const { chatId } = request.params;
+      const clerkUserId = await getCurrentUserId(request);
+      const chat = await chatsStore.getChatById(chatId);
+      if (!chat) throw app.httpErrors.notFound("Chat not found");
+      if (!chat.participants.some((p) => p.user.userId === clerkUserId)) {
+        throw app.httpErrors.forbidden("Not a member");
+      }
+      const duration = request.body?.duration ?? "forever";
+      const ms = SELF_MUTE_DURATIONS_MS[duration];
+      if (!ms) {
+        return reply.code(400).send({ error: "duration must be 8h, 1d, 1w, or forever" });
+      }
+      const selfMutedUntil = new Date(Date.now() + ms).toISOString();
+      await app.chatService.setSelfMuted(chatId, clerkUserId, selfMutedUntil);
+      app.broadcastToUser(clerkUserId, {
+        type: "room-update",
+        chatId,
+        updates: { mutedByUser: true, selfMutedUntil },
+      });
+      return reply.send({ success: true, mutedByUser: true, selfMutedUntil });
+    },
+  );
 
   app.delete<{ Params: { chatId: string } }>("/mute-me", async (request, reply) => {
     const { chatId } = request.params;
@@ -237,13 +254,13 @@ export default async function chatIdRoutes(app: FastifyInstance) {
     if (!chat.participants.some((p) => p.user.userId === clerkUserId)) {
       throw app.httpErrors.forbidden("Not a member");
     }
-    const mutedByUser = await chatsStore.setMutedByUser(chatId, clerkUserId, false);
+    await app.chatService.setSelfMuted(chatId, clerkUserId, null);
     app.broadcastToUser(clerkUserId, {
       type: "room-update",
       chatId,
-      updates: { mutedByUser },
+      updates: { mutedByUser: false, selfMutedUntil: null },
     });
-    return reply.send({ success: true, mutedByUser });
+    return reply.send({ success: true, mutedByUser: false, selfMutedUntil: null });
   });
 
   interface UpdatePictureBody {

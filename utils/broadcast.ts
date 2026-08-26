@@ -126,10 +126,12 @@ export async function notifyNewMessage(
   broadcastToChat(chat._id, payload);
 
   const participantClerkIds = chat.participants.map((p) => p.user.userId);
-  // Self-muted users should not receive push notifications for this chat.
+  // Self-muted users (expiry in the future) get no push for this chat.
+  // Real-time WS messages still arrive — mute is notifications-only.
   const pushClerkIds = participantClerkIds.filter((id) => {
     const p = chat.participants.find((pp) => pp.user.userId === id);
-    return !p?.mutedByUser;
+    if (!p?.selfMutedUntil) return true;
+    return Date.parse(p.selfMutedUntil) <= Date.now();
   });
   void sendNewMessagePush(
     {

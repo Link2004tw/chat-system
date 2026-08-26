@@ -58,10 +58,11 @@ try {
   console.log('✓ unmuted → allowed');
 
   // ── Self-mute round-trip ──
-  const smBefore = await chatsStore.setMutedByUser(chat._id, B, true);
-  if (smBefore !== true) throw new Error('setMutedByUser true failed');
-  const smAfter = await chatsStore.setMutedByUser(chat._id, B, false);
-  if (smAfter !== false) throw new Error('setMutedByUser false failed');
+  const future = new Date(Date.now() + 8*3600e3).toISOString();
+  const smBefore = await chatsStore.setSelfMuted(chat._id, B, future);
+  if (smBefore !== future) throw new Error('setSelfMuted future failed');
+  const smAfter = await chatsStore.setSelfMuted(chat._id, B, null);
+  if (smAfter !== null) throw new Error('setSelfMuted null failed');
   console.log('✓ self-mute round-trip OK');
 
   // ── Mute Carol (owner/admin can do it, non-admin cannot) ──
