@@ -686,6 +686,7 @@ export class ChatsStore {
 
     const out: unknown[] = [];
     for (const chat of views) {
+      const self = chat.participants.find((p) => p.user.userId === clerkId);
       const base: Record<string, unknown> = {
         _id: chat._id,
         name: chat.name || null,
@@ -694,6 +695,7 @@ export class ChatsStore {
         mentionedCount: await this.getUnreadMentionedCountForUser(chat._id, clerkId),
         updatedAt: chat.updatedAt,
         lastMessage: null,
+        mutedByUser: self?.mutedByUser ?? false,
       };
 
       if (chat.lastMessage) {
