@@ -68,6 +68,11 @@ export class ChatService {
     return chatsStore.getChatSummaries(clerkUserId);
   }
 
+  /** `/chats?since=` delta payload (local-first sync — PLAN-local-first.md C1). */
+  async getSummariesSince(clerkUserId: string, since: string) {
+    return chatsStore.getChatSummariesSince(clerkUserId, since);
+  }
+
   /** `/chats/search` — public/protected rooms matching a prefix. */
   async search(q: string, clerkUserId: string) {
     return chatsStore.searchChats(q, clerkUserId);

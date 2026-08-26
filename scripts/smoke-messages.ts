@@ -6,7 +6,7 @@
 // encryptHelper reads MESSAGE_ENCRYPTION_KEY at module load — load .env first.
 import "dotenv/config";
 
-import { messagesStore } from "../db/messages.store.js";
+import { messagesStore, InvalidDeltaCursorError } from "../db/messages.store.js";
 import { chatsStore } from "../db/chats.store.js";
 import { usersStore } from "../db/users.store.js";
 import { requestsStore } from "../db/requests.store.js";
@@ -566,6 +566,79 @@ async function main() {
   // Restore the non-friend baseline for other smoke scripts.
   await requestsStore.removeFriendFromUser("user_alice", "user_bob");
   await requestsStore.removeFriendFromUser("user_bob", "user_alice");
+
+  // ── Delta sync (?after= — local-first leaf C1, PLAN-local-first.md) ──
+  console.log("\nDelta sync (?after=)…");
+  const deltaChat = await chatsStore.createGroupChat({
+    creatorId: "user_alice",
+    name: "Delta Chat",
+    memberIds: ["user_bob"],
+    access: "private",
+  });
+  const dMsgs: Awaited<ReturnType<typeof messagesStore.createMessage>>[] = [];
+  for (let i = 0; i < 5; i++) {
+    dMsgs.push(
+      await messagesStore.createMessage({
+        chatId: deltaChat._id,
+        clerkUserId: i % 2 === 0 ? "user_alice" : "user_bob",
+        content: `delta ${i}`,
+      }),
+    );
+    // Distinct ISO-ms timestamps so the strict-`>` ISO boundary below is
+    // deterministic (message-id cursors don't need this — they tie-break on
+    // _id).
+    await new Promise((r) => setTimeout(r, 5));
+  }
+
+  const dAll = await messagesStore.getMessagesAfter(deltaChat._id, 50, dMsgs[0]!._id);
+  check(
+    "delta strictly after cursor, ascending",
+    dAll.messages.length === 4 &&
+      dAll.messages[0]!.content === "delta 1" &&
+      dAll.messages[3]!.content === "delta 4" &&
+      dAll.messages.every((m, i, arr) => i === 0 || arr[i - 1]!.createdAt <= m.createdAt),
+    JSON.stringify(dAll.messages.map((m) => m.content)),
+  );
+  check("caught up → hasMore false + nextAfter null", !dAll.hasMore && dAll.nextAfter === null);
+
+  const dIso = await messagesStore.getMessagesAfter(
+    deltaChat._id,
+    50,
+    new Date(Date.parse(dMsgs[0]!.createdAt)).toISOString(),
+  );
+  check(
+    "ISO timestamp cursor excludes the boundary message",
+    dIso.messages.length === 4 && dIso.messages.every((m) => m._id !== dMsgs[0]!._id),
+    String(dIso.messages.length),
+  );
+
+  const dPage1 = await messagesStore.getMessagesAfter(deltaChat._id, 2, dMsgs[0]!._id);
+  const dPage2 = await messagesStore.getMessagesAfter(deltaChat._id, 50, dPage1.nextAfter!);
+  check(
+    "delta pagination chain via nextAfter",
+    dPage1.hasMore === true &&
+      dPage1.nextAfter !== null &&
+      dPage1.messages.map((m) => m.content).join() === "delta 1,delta 2" &&
+      dPage2.messages.map((m) => m.content).join() === "delta 3,delta 4" &&
+      dPage2.hasMore === false,
+    JSON.stringify([dPage1, dPage2].map((p) => p.messages.map((m) => m.content))),
+  );
+
+  await messagesStore.softDeleteMessage({ messageId: dMsgs[4]!._id, clerkUserId: "user_alice" });
+  const dDel = await messagesStore.getMessagesAfter(deltaChat._id, 50, dMsgs[3]!._id);
+  check(
+    "soft-deleted messages excluded from deltas",
+    dDel.messages.length === 0,
+    JSON.stringify(dDel.messages.map((m) => m.content)),
+  );
+
+  let badCursorRejected = false;
+  try {
+    await messagesStore.getMessagesAfter(deltaChat._id, 50, "not-a-real-message-id");
+  } catch (err) {
+    badCursorRejected = err instanceof InvalidDeltaCursorError;
+  }
+  check("unresolvable cursor rejected (InvalidDeltaCursorError)", badCursorRejected);
 
   console.log(failures === 0 ? "\nAll smoke checks passed ✓" : `\n${failures} check(s) failed ✗`);
   process.exit(failures === 0 ? 0 : 1);

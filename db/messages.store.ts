@@ -209,6 +209,80 @@ async function messageViewById(messageId: string): Promise<MessageView | null> {
   return toMessageView(messageId, doc);
 }
 
+/** Thrown by `getMessagesAfter` when the `after` cursor is neither a known
+ * message id nor an ISO timestamp. Routes map it to HTTP 400 — unlike the
+ * tolerant backward `before` cursor, a broken delta cursor must be loud or
+ * clients would silently miss messages. */
+export class InvalidDeltaCursorError extends Error {}
+
+/**
+ * Shared page decoration for both pagination directions: applies
+ * "delete for me" hiding, then resolves author read receipts (`seenBy`) from
+ * member read cursors. Input order is preserved — callers sort/reverse as
+ * their direction requires.
+ */
+async function buildPageViews(
+  chatId: string,
+  page: { id: string; doc: MessageDoc }[],
+  forUserId?: string,
+): Promise<MessageView[]> {
+  // "Delete for me": hide messages this user opted out of (post-filter;
+  // pagination cursors stay based on the unfiltered page).
+  const visible =
+    forUserId == null
+      ? page
+      : page.filter(({ doc }) => !(doc.deletedFor ?? []).includes(forUserId));
+
+  // Read receipts: the author sees who has read each of their messages,
+  // derived from member read cursors (`lastReadAt >= createdAt`) — no
+  // per-message writes. Only the author's own messages carry `seenBy`;
+  // other members never receive it. Usernames are bulk-resolved once per
+  // page.
+  // userId + cursor pairs first; usernames are resolved in bulk below.
+  const seenByIds = new Map<string, { userId: string; lastReadAt: string }[]>();
+  if (forUserId != null) {
+    const cursors = await chatsStore.getMemberReadCursors(chatId);
+    if (cursors.size > 0) {
+      const readerIds = new Set<string>();
+      for (const { id, doc } of visible) {
+        if (doc.authorId !== forUserId) continue;
+        const readers = [...cursors.entries()]
+          .filter(([userId, lastReadAt]) => userId !== forUserId && lastReadAt >= doc.createdAt)
+          .sort((a, b) => a[1].localeCompare(b[1]));
+        if (readers.length === 0) continue;
+        seenByIds.set(
+          id,
+          readers.map(([userId, lastReadAt]) => ({ userId, lastReadAt })),
+        );
+        for (const [userId] of readers) readerIds.add(userId);
+      }
+    }
+  }
+  const seenByMap = new Map<string, MessageView["seenBy"]>();
+  if (forUserId != null && seenByIds.size > 0) {
+    const readerIds = new Set<string>();
+    for (const readers of seenByIds.values()) {
+      for (const r of readers) readerIds.add(r.userId);
+    }
+    const users = await usersStore.getUserPublicProfiles([...readerIds]);
+    const byId = new Map(users.map((u) => [u.userId, u.username]));
+    for (const [messageId, readers] of seenByIds) {
+      seenByMap.set(
+        messageId,
+        readers.map((r) => ({
+          userId: r.userId,
+          username: byId.get(r.userId) ?? "",
+          lastReadAt: r.lastReadAt,
+        })),
+      );
+    }
+  }
+
+  return Promise.all(
+    visible.map((d) => toMessageView(d.id, d.doc, seenByMap.get(d.id) ?? [])),
+  );
+}
+
 /**
  * Fetches a page of messages newest-first with a "before" cursor, returning
  * them in chronological order (mirrors MessageService.getMessages).
@@ -330,61 +404,7 @@ export class MessagesStore {
 
     const hasMore = docs.length === limit + 1;
     const page = hasMore ? docs.slice(0, limit) : docs;
-    // "Delete for me": hide messages this user opted out of (post-filter;
-    // pagination cursors stay based on the unfiltered page).
-    const visible =
-      forUserId == null
-        ? page
-        : page.filter(({ doc }) => !(doc.deletedFor ?? []).includes(forUserId));
-
-    // Read receipts: the author sees who has read each of their messages,
-    // derived from member read cursors (`lastReadAt >= createdAt`) — no
-    // per-message writes. Only the author's own messages carry `seenBy`;
-    // other members never receive it. Usernames are bulk-resolved once per
-    // page.
-    // userId + cursor pairs first; usernames are resolved in bulk below.
-    const seenByIds = new Map<string, { userId: string; lastReadAt: string }[]>();
-    if (forUserId != null) {
-      const cursors = await chatsStore.getMemberReadCursors(chatId);
-      if (cursors.size > 0) {
-        const readerIds = new Set<string>();
-        for (const { id, doc } of visible) {
-          if (doc.authorId !== forUserId) continue;
-          const readers = [...cursors.entries()]
-            .filter(([userId, lastReadAt]) => userId !== forUserId && lastReadAt >= doc.createdAt)
-            .sort((a, b) => a[1].localeCompare(b[1]));
-          if (readers.length === 0) continue;
-          seenByIds.set(
-            id,
-            readers.map(([userId, lastReadAt]) => ({ userId, lastReadAt })),
-          );
-          for (const [userId] of readers) readerIds.add(userId);
-        }
-      }
-    }
-    const seenByMap = new Map<string, MessageView["seenBy"]>();
-    if (forUserId != null && seenByIds.size > 0) {
-      const readerIds = new Set<string>();
-      for (const readers of seenByIds.values()) {
-        for (const r of readers) readerIds.add(r.userId);
-      }
-      const users = await usersStore.getUserPublicProfiles([...readerIds]);
-      const byId = new Map(users.map((u) => [u.userId, u.username]));
-      for (const [messageId, readers] of seenByIds) {
-        seenByMap.set(
-          messageId,
-          readers.map((r) => ({
-            userId: r.userId,
-            username: byId.get(r.userId) ?? "",
-            lastReadAt: r.lastReadAt,
-          })),
-        );
-      }
-    }
-
-    const views = await Promise.all(
-      visible.map((d) => toMessageView(d.id, d.doc, seenByMap.get(d.id) ?? [])),
-    );
+    const views = await buildPageViews(chatId, page, forUserId);
 
     // Mango returns newest-first; the client wants chronological order. The
     // next-older-page cursor is the oldest message of the SHOWN page (last in
@@ -395,6 +415,75 @@ export class MessagesStore {
       messages: views.reverse(),
       hasMore,
       nextCursor: hasMore ? oldestShown : null,
+    };
+  }
+
+  /**
+   * Delta catch-up for local-first sync (PLAN-local-first.md C1): the mirror
+   * of `getMessages` — messages strictly NEWER than the `after` cursor, in
+   * chronological (ascending) order, bounded by [limit]. The cursor is a
+   * message id (deterministic `(createdAt, _id)` tie-break) or an ISO
+   * timestamp. Unresolvable cursors throw `InvalidDeltaCursorError` (→ HTTP
+   * 400) rather than silently falling back: delta clients dedupe by id, so a
+   * loud error is always safer than a hidden gap.
+   *
+   * Returns `nextAfter` = the id of the newest SHOWN message for the client
+   * to round-trip as the next cursor (null once caught up).
+   */
+  async getMessagesAfter(
+    chatId: string,
+    limit = 50,
+    after: string,
+    forUserId?: string,
+  ): Promise<{
+    messages: MessageView[];
+    hasMore: boolean;
+    nextAfter: string | null;
+  }> {
+    const baseSelector = {
+      chatId,
+      isDeleted: false,
+    };
+
+    // Resolve the cursor: a real message id wins; otherwise it must be ISO.
+    const cursorDoc = await messageDocById(after);
+    if (!cursorDoc && Number.isNaN(Date.parse(after))) {
+      throw new InvalidDeltaCursorError(
+        "after must be a message id or an ISO timestamp",
+      );
+    }
+
+    const res = await messages().find({
+      selector: cursorDoc
+        ? {
+            ...baseSelector,
+            $or: [
+              { createdAt: { $gt: cursorDoc.createdAt } },
+              { createdAt: cursorDoc.createdAt, _id: { $gt: after } },
+            ],
+          }
+        : {
+            ...baseSelector,
+            createdAt: { $gt: new Date(Date.parse(after)).toISOString() },
+          },
+      sort: [{ createdAt: "asc" }, { _id: "asc" }],
+      limit: limit + 1,
+      use_index: "by-chat-created",
+    });
+    const docs = res.docs.map((d) => ({ id: d._id, doc: messageFromDoc(d) }));
+
+    const hasMore = docs.length === limit + 1;
+    const page = hasMore ? docs.slice(0, limit) : docs;
+    const views = await buildPageViews(chatId, page, forUserId);
+
+    // Already ascending. The continuation cursor is the newest SHOWN message
+    // (last in the ASC result, excluding the hasMore sentinel), so nothing is
+    // skipped between delta pages.
+    const newestShown = page.length > 0 ? page[page.length - 1]!.id : null;
+    return {
+      messages: views,
+      hasMore,
+      nextAfter: hasMore ? newestShown : null,
     };
   }
 

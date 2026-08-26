@@ -672,3 +672,44 @@ Decisions:
 
 Web client work in Phases 16–18 lands in `chat-demo/` (no tasks.md there —
 tracked here until one exists).
+
+## Phase 19 — Local-first delta sync (C1)
+Source: `PLAN-local-first.md` leaf C1. Gate: `gates/C1-backend-delta-sync.md`.
+Decisions (confirmed):
+- **`GET /chats/:chatId/messages?after=<messageId|iso-ts>&limit=n`** — the
+  mirror of today's `before` pagination: messages strictly newer than the
+  cursor, oldest-first, same response shape (`messages`, `name`, `more`,
+  `canSendMessages`, `isDm`) plus **`nextAfter`** (id of the newest shown
+  message; null when caught up). Cursor resolution: a real message id wins
+  (deterministic `(createdAt, _id)` tie-break, ascending); otherwise it must
+  parse as an ISO timestamp; anything else → **400** (`after` is a sync
+  contract — silent fallback would hide gaps, unlike the tolerant `before`).
+  Same "delete for me" hiding + author-only `seenBy` as `before` pages.
+- **`GET /chats?since=<iso>`** — returns `{ chats: [...], deletedChatIds:
+  [...], serverTime }`. `chats` are full `/chats/all` summaries for chats
+  whose doc `updatedAt > since` (membership ADDS already bump `updatedAt`
+  via `addMember`; summaries built per changed chat only, so unread counts
+  etc. aren't recomputed for unchanged rooms). `serverTime` is the next
+  cursor (strictly-greater boundary; client dedupes by `_id`, so a rare
+  duplicate beats a gap).
+- **Deletion tombstones** — `deleteChat` writes an idempotent
+  `deleted:<chatId>` doc into `chat_chats` (`{kind: "chat-tombstone",
+  chatId, deletedAt}`) before destroying the chat; the delta reads them via
+  an `_all_docs` prefix range (no new index) and reports ids tombstoned
+  after `since`. Tombstones never match chat queries (no `access` field,
+  direct-id reads only) and are invisible to schema parsing.
+- **Membership removals must be visible**: `removeMember` now bumps
+  `chat.updatedAt` (best-effort RMW) so leave/kick shows up in deltas.
+
+| # | Title | Description | Priority | Difficulty |
+|---|-------|-------------|----------|------------|
+| 1 | ✅ `messagesStore.getMessagesAfter` | Ascending keyset fetch on `by-chat-created` (`$or` bound: `createdAt > cursor.ts` OR same ts AND `_id > cursor.id`; plain `createdAt $gt` for ISO cursors), limit+1 sentinel, shared page decoration with `getMessages` (delete-for-me filter + seenBy extracted into one helper both call); throws `InvalidDeltaCursorError` on unresolvable cursors | High | Medium |
+| 2 | ✅ Messages route `?after=` | `routes/messages/messages.route.ts`: accept `after`, reject `before`+`after` together, map `InvalidDeltaCursorError` → 400, add `nextAfter` to the response (backward responses unchanged) | High | Easy |
+| 3 | ✅ Chat tombstones + removeMember bump | `db/chats.store.ts`: idempotent `deleted:<chatId>` tombstone write in `deleteChat`; `removeMember` bumps `chat.updatedAt` best-effort | High | Easy |
+| 4 | ✅ `chatsStore.getChatSummariesSince` | Extract the per-chat summary builder from `getChatSummaries` (identical shape), filter views by `updatedAt > since`, collect fresh tombstones, return `{ chats, deletedChatIds, serverTime }`; service delegate `getSummariesSince` | High | Medium |
+| 5 | ✅ Chats route `?since=` | `GET /chats` root route branches on `since`: absent → existing raw list untouched; present but unparseable → 400; else the delta payload | High | Easy |
+| 6 | ✅ Smoke tests + tsc | `smoke-messages.ts`: delta section (bounds, ascending order, pagination chain via `nextAfter`, ISO cursor, soft-deleted excluded, invalid cursor rejected). `smoke-chats.ts`: since section (changed chat included, unchanged excluded, message/rename bumps detected, delete → `deletedChatIds`, membership removal visible). `tsc --noEmit` clean. (Throwaway CouchDB — `resetCouch()`!) | High | Medium |
+
+✅ **Done (2026-08-26):** all six rows implemented — see gate
+`gates/C1-backend-delta-sync.md`. Backend contract for local-first sync is
+frozen; Flutter L1 can code against it.

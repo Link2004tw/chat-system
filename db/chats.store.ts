@@ -697,80 +697,122 @@ export class ChatsStore {
 
     const out: unknown[] = [];
     for (const chat of views) {
-      const self = chat.participants.find((p) => p.user.userId === clerkId);
-      const base: Record<string, unknown> = {
-        _id: chat._id,
-        name: chat.name || null,
-        access: chat.access,
-        unreadCount: await this.getUnreadCountForUser(chat._id, clerkId),
-        mentionedCount: await this.getUnreadMentionedCountForUser(chat._id, clerkId),
-        updatedAt: chat.updatedAt,
-        lastMessage: null,
-        mutedByUser: isSelfMutedNow(self?.selfMutedUntil),
-        selfMutedUntil: self?.selfMutedUntil ?? null,
-      };
-
-      if (chat.lastMessage) {
-        const msgDoc = await couch()
-          .db.use("chat_messages")
-          .get(chat.lastMessage)
-          .catch(() => null);
-        if (msgDoc) {
-          // Admin notices ("X updated the room", invites, kicks, role changes)
-          // are stored as system/event messages and bump chat.lastMessage;
-          // using one as the list preview would clobber the last real message
-          // the moment a room is updated. Walk back to the newest real message.
-          let m = asRecord(msgDoc);
-          if ((m.event as string | undefined) || m.contentType === "system") {
-            const real = await this.findLastRealMessageDoc(chat._id);
-            if (real) m = real;
-          }
-          const author = await usersStore.getUserPublicProfile((m.authorId as string) ?? "");
-          const preview = this.decryptPreview({
-            ...(m.contentType !== undefined ? { contentType: m.contentType as string } : {}),
-            ...(m.content !== undefined ? { content: m.content as string } : {}),
-            caption: (m.caption as string | null) ?? null,
-            iv: (m.iv as string | null) ?? null,
-            authTag: (m.authTag as string | null) ?? null,
-          });
-          base.lastMessage = {
-            content: preview,
-            contentType: m.contentType,
-            // Raw media URL so clients can render a thumbnail in the chat
-            // list (text/system messages have no URL).
-            mediaUrl:
-              m.contentType !== "text" && m.contentType !== "system"
-                ? ((m.content as string) ?? null)
-                : null,
-            sentAt: (m.createdAt as string) ?? null,
-            senderId: author?.username ?? "",
-          };
-        }
-      }
-
-      if (chat.access !== "direct") {
-        out.push({
-          ...base,
-          pictureUrl: chat.pictureUrl || null,
-          description: chat.description || "",
-          participantCount: chat.participants.length,
-          previewMembers: chat.participants.slice(0, 3).map((p) => p.user.username || "User"),
-        });
-      } else {
-        const other = chat.participants.find((p) => p.user.userId !== clerkId);
-        out.push({
-          ...base,
-          otherUser: other
-            ? {
-                clerkId: other.user.userId,
-                name: other.user.username || "User",
-                imageUrl: other.user.profileImageUrl || null,
-              }
-            : null,
-        });
-      }
+      out.push(await this.buildChatSummary(chat, clerkId));
     }
     return out;
+  }
+
+  /**
+   * `/chats?since=` delta (local-first sync — PLAN-local-first.md C1): full
+   * `/chats/all` summaries for the caller's chats whose doc `updatedAt` is
+   * strictly after [since], the ids of chats deleted (tombstoned) after
+   * [since], and [serverTime] as the next cursor. Membership adds already
+   * bump `updatedAt` (addMember); removals bump it via removeMember.
+   */
+  async getChatSummariesSince(
+    clerkId: string,
+    since: string,
+  ): Promise<{ chats: unknown[]; deletedChatIds: string[]; serverTime: string }> {
+    const views = await this.getUserChats(clerkId);
+    // ISO timestamps compare correctly as strings; strictly-greater boundary
+    // (the client dedupes by _id, so a rare duplicate beats a gap).
+    const changed = views
+      .filter((c) => c.updatedAt > since)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    const summaries: unknown[] = [];
+    for (const chat of changed) {
+      summaries.push(await this.buildChatSummary(chat, clerkId));
+    }
+
+    // Deletion tombstones (`deleted:<chatId>` docs written by deleteChat) via
+    // an _all_docs prefix range — no index needed, and normal chat queries
+    // never see these docs (no `access` field; direct-id reads only).
+    const tRes = await chats().list({
+      startkey: "deleted:",
+      endkey: "deleted:\ufff0",
+      include_docs: true,
+    });
+    const deletedChatIds = tRes.rows
+      .map((r) => ({ id: r.id, doc: r.doc as { deletedAt?: string } | null }))
+      .filter(({ doc }) => typeof doc?.deletedAt === "string" && doc.deletedAt > since)
+      .map(({ id }) => id.slice("deleted:".length));
+
+    return { chats: summaries, deletedChatIds, serverTime: new Date().toISOString() };
+  }
+
+  /** One `/chats/all` row (shared by getChatSummaries + getChatSummariesSince). */
+  private async buildChatSummary(chat: ChatView, clerkId: string): Promise<Record<string, unknown>> {
+    const self = chat.participants.find((p) => p.user.userId === clerkId);
+    const base: Record<string, unknown> = {
+      _id: chat._id,
+      name: chat.name || null,
+      access: chat.access,
+      unreadCount: await this.getUnreadCountForUser(chat._id, clerkId),
+      mentionedCount: await this.getUnreadMentionedCountForUser(chat._id, clerkId),
+      updatedAt: chat.updatedAt,
+      lastMessage: null,
+      mutedByUser: isSelfMutedNow(self?.selfMutedUntil),
+      selfMutedUntil: self?.selfMutedUntil ?? null,
+    };
+
+    if (chat.lastMessage) {
+      const msgDoc = await couch()
+        .db.use("chat_messages")
+        .get(chat.lastMessage)
+        .catch(() => null);
+      if (msgDoc) {
+        // Admin notices ("X updated the room", invites, kicks, role changes)
+        // are stored as system/event messages and bump chat.lastMessage;
+        // using one as the list preview would clobber the last real message
+        // the moment a room is updated. Walk back to the newest real message.
+        let m = asRecord(msgDoc);
+        if ((m.event as string | undefined) || m.contentType === "system") {
+          const real = await this.findLastRealMessageDoc(chat._id);
+          if (real) m = real;
+        }
+        const author = await usersStore.getUserPublicProfile((m.authorId as string) ?? "");
+        const preview = this.decryptPreview({
+          ...(m.contentType !== undefined ? { contentType: m.contentType as string } : {}),
+          ...(m.content !== undefined ? { content: m.content as string } : {}),
+          caption: (m.caption as string | null) ?? null,
+          iv: (m.iv as string | null) ?? null,
+          authTag: (m.authTag as string | null) ?? null,
+        });
+        base.lastMessage = {
+          content: preview,
+          contentType: m.contentType,
+          // Raw media URL so clients can render a thumbnail in the chat
+          // list (text/system messages have no URL).
+          mediaUrl:
+            m.contentType !== "text" && m.contentType !== "system"
+              ? ((m.content as string) ?? null)
+              : null,
+          sentAt: (m.createdAt as string) ?? null,
+          senderId: author?.username ?? "",
+        };
+      }
+    }
+
+    if (chat.access !== "direct") {
+      return {
+        ...base,
+        pictureUrl: chat.pictureUrl || null,
+        description: chat.description || "",
+        participantCount: chat.participants.length,
+        previewMembers: chat.participants.slice(0, 3).map((p) => p.user.username || "User"),
+      };
+    }
+    const other = chat.participants.find((p) => p.user.userId !== clerkId);
+    return {
+      ...base,
+      otherUser: other
+        ? {
+            clerkId: other.user.userId,
+            name: other.user.username || "User",
+            imageUrl: other.user.profileImageUrl || null,
+          }
+        : null,
+    };
   }
 
   /**
@@ -875,6 +917,10 @@ export class ChatsStore {
       .catch(() => null);
     if (!doc) return;
     await members().destroy(memberId, (doc as { _rev: string })._rev);
+    // Bump updatedAt so `/chats?since=` deltas notice membership changes
+    // (local-first sync — PLAN-local-first.md C1). Best-effort: the chat may
+    // be mid-teardown and gone already.
+    await this.patchChat(chatId, { updatedAt: new Date().toISOString() }).catch(() => {});
     await cache.invalidateChat(chatId);
   }
 
@@ -1080,6 +1126,20 @@ export class ChatsStore {
     if (deletes.length > 0) {
       await members().bulk({ docs: deletes });
     }
+    // Deletion tombstone for `/chats?since=` deltas (PLAN-local-first.md C1).
+    // Idempotent across repeated teardowns (smoke scripts): a conflict just
+    // means the tombstone already exists. Written before the chat doc goes
+    // away; normal chat reads never match it (direct-id lookups only).
+    await chats()
+      .insert(
+        { kind: "chat-tombstone", chatId, deletedAt: new Date().toISOString() } as Record<
+          string,
+          unknown
+        >,
+        `deleted:${chatId}`,
+      )
+      .catch(() => {});
+
     const chatDoc = await chats()
       .get(chatId)
       .catch(() => null);

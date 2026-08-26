@@ -172,6 +172,87 @@ async function main() {
   const read = await chatsStore.makeAsRead(dm._id, "user_alice");
   check("chatsStore.makeAsRead with no messages reports none", read.updated === false);
 
+  // ── Delta since (local-first leaf C1, PLAN-local-first.md) ──
+  console.log("Delta since…");
+  const sinceChat = await chatsStore.createGroupChat({
+    creatorId: "user_alice",
+    name: "Since Chat",
+    memberIds: ["user_bob"],
+    access: "private",
+  });
+  await new Promise((r) => setTimeout(r, 20)); // ensure updatedAt > creation ts
+  const cutoff = new Date().toISOString();
+
+  const d0 = await chatsStore.getChatSummariesSince("user_alice", cutoff);
+  check(
+    "no changes after cutoff → empty delta",
+    d0.chats.length === 0 && d0.deletedChatIds.length === 0 && typeof d0.serverTime === "string",
+    JSON.stringify(d0),
+  );
+
+  // A message send bumps chat.updatedAt → the chat must appear in the delta.
+  const { messagesStore } = await import("../db/messages.store.js");
+  await messagesStore.createMessage({
+    chatId: sinceChat._id,
+    clerkUserId: "user_alice",
+    content: "bump",
+  });
+  const d1 = await chatsStore.getChatSummariesSince("user_alice", cutoff);
+  const d1row = (d1.chats as any[]).find((s) => s._id === sinceChat._id);
+  check(
+    "message send surfaces the chat in the delta",
+    d1.chats.length === 1 && d1row?.lastMessage?.content === "bump",
+    JSON.stringify(d1.chats),
+  );
+
+  // Rename also bumps updatedAt; an unchanged chat stays out.
+  // (Sleep past d1.serverTime's millisecond — the delta boundary is strictly
+  // greater, and same-ms writes after the snapshot are out of its window.)
+  await new Promise((r) => setTimeout(r, 10));
+  await chatsStore.renameChat(sinceChat._id, "Since Chat Renamed");
+  const d2 = await chatsStore.getChatSummariesSince("user_alice", d1.serverTime);
+  check(
+    "rename surfaces; serverTime cursor advances",
+    (d2.chats as any[]).some((s) => s._id === sinceChat._id && s.name === "Since Chat Renamed"),
+    JSON.stringify(d2.chats),
+  );
+
+  // Membership removal bumps updatedAt too — but the removed user no longer
+  // sees the chat; the remaining owner does.
+  await chatsStore.removeMember(sinceChat._id, "user_bob");
+  const d3owner = await chatsStore.getChatSummariesSince("user_bob", d2.serverTime);
+  const d3alice = await chatsStore.getChatSummariesSince("user_alice", d2.serverTime);
+  check(
+    "leave/kick invisible to the removed user, visible to the owner",
+    !(d3owner.chats as any[]).some((s) => s._id === sinceChat._id) &&
+      (d3alice.chats as any[]).some((s) => s._id === sinceChat._id),
+    JSON.stringify([d3owner.chats.length, d3alice.chats.length]),
+  );
+
+  // Deletion → tombstone reported exactly once per cursor window.
+  await chatsStore.deleteChat(sinceChat._id);
+  const d4 = await chatsStore.getChatSummariesSince("user_alice", d3alice.serverTime);
+  check(
+    "deleteChat tombstone appears in deletedChatIds",
+    d4.deletedChatIds.includes(sinceChat._id) &&
+      !(d4.chats as any[]).some((s) => s._id === sinceChat._id),
+    JSON.stringify(d4.deletedChatIds),
+  );
+  const d5 = await chatsStore.getChatSummariesSince("user_alice", d4.serverTime);
+  check(
+    "tombstone not re-reported after its cursor window",
+    !d5.deletedChatIds.includes(sinceChat._id),
+    JSON.stringify(d5.deletedChatIds),
+  );
+  // Repeated teardown (smoke scripts call deleteChat twice) stays idempotent.
+  let repeatDeleteOk = true;
+  try {
+    await chatsStore.deleteChat(sinceChat._id);
+  } catch {
+    repeatDeleteOk = false;
+  }
+  check("deleteChat idempotent across repeats", repeatDeleteOk);
+
   console.log(failures === 0 ? "\nAll smoke checks passed ✓" : `\n${failures} check(s) failed ✗`);
   process.exit(failures === 0 ? 0 : 1);
 }

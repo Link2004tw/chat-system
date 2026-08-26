@@ -23,11 +23,24 @@ export default async function chatRoutes(app: FastifyInstance) {
     return userId;
   };
 
-  // GET /api/chats - Get all chats for current user
-  app.get("/", async (request) => {
+  // GET /api/chats            - raw chat views for current user (legacy)
+  // GET /api/chats?since=<iso> - delta payload { chats, deletedChatIds,
+  //   serverTime } for local-first sync (PLAN-local-first.md C1)
+  app.get<{ Querystring: { since?: string } }>("/", async (request) => {
     const clerkUserId = await getCurrentUserId(request);
-    const chats = await request.server.chatService.getUserChats(clerkUserId);
-    return chats;
+
+    const since = request.query.since;
+    if (since === undefined || since === "") {
+      const chats = await request.server.chatService.getUserChats(clerkUserId);
+      return chats;
+    }
+    if (Number.isNaN(Date.parse(since))) {
+      throw app.httpErrors.badRequest("since must be an ISO timestamp");
+    }
+    return request.server.chatService.getSummariesSince(
+      clerkUserId,
+      new Date(Date.parse(since)).toISOString(),
+    );
   });
 
   // POST /api/chats - Create a new group chat

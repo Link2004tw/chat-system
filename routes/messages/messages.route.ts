@@ -1,7 +1,11 @@
 import type { FastifyInstance } from "fastify";
 import { getOrCreateUserById } from "../../services/user.service.js";
 import { chatsStore } from "../../db/chats.store.js";
-import { messagesStore } from "../../db/messages.store.js";
+import {
+  messagesStore,
+  InvalidDeltaCursorError,
+  type MessageView,
+} from "../../db/messages.store.js";
 import { notifyNewMessage } from "../../utils/broadcast.js";
 import { checkActionLimit, limitMessage } from "../../utils/rate-limit.js";
 
@@ -22,7 +26,7 @@ export default async function messagesRoutes(app: FastifyInstance) {
 
   app.get<{
     Params: { chatId: string };
-    Querystring: { limit?: string; before?: string };
+    Querystring: { limit?: string; before?: string; after?: string };
   }>("/", async (request) => {
     // 1. Get authenticated Clerk user ID
     const clerkUserId = await getCurrentUserId(request);
@@ -38,6 +42,11 @@ export default async function messagesRoutes(app: FastifyInstance) {
     }
 
     const before = request.query.before;
+    const after = request.query.after;
+
+    if (before !== undefined && after !== undefined) {
+      throw app.httpErrors.badRequest("Use either 'before' or 'after', not both");
+    }
 
     // 3. Verify user is a participant
     const user = await getOrCreateUserById(clerkUserId);
@@ -60,21 +69,37 @@ export default async function messagesRoutes(app: FastifyInstance) {
 
     const roomName = await chatsStore.getRoomName(chatId, clerkUserId);
 
-    // 4. Fetch messages using your MessageService (hiding messages the
-    //    caller deleted for themselves).
-    const { messages, hasMore, nextCursor } = await messagesStore.getMessages(
-      chatId,
-      limit,
-      before,
-      clerkUserId,
-    );
+    // 4. Fetch messages: `after` = delta catch-up (strictly newer than the
+    //    cursor, oldest-first — local-first sync); otherwise the classic
+    //    newest-first page with backward `before` pagination.
+    let page: {
+      messages: MessageView[];
+      hasMore: boolean;
+      nextCursor?: string | null;
+      nextAfter?: string | null;
+    };
+    if (after !== undefined) {
+      try {
+        page = await messagesStore.getMessagesAfter(chatId, limit, after, clerkUserId);
+      } catch (err) {
+        if (err instanceof InvalidDeltaCursorError) {
+          throw app.httpErrors.badRequest(err.message);
+        }
+        throw err;
+      }
+    } else {
+      page = await messagesStore.getMessages(chatId, limit, before, clerkUserId);
+    }
+    const { messages, hasMore } = page;
 
     // 5. Return messages in chronological order
     return {
       messages,
       name: roomName,
       more: hasMore,
-      nextCursor,
+      ...(after !== undefined
+        ? { nextAfter: page.nextAfter ?? null }
+        : { nextCursor: page.nextCursor }),
       canSendMessages: chat.canSendMessages,
       isDm: chat.access === "direct",
     };
