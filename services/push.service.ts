@@ -9,12 +9,29 @@
 //    configured.
 //  - If Firebase is configured but the FCM send fails, we log and swallow
 //    the error — push must never break the chat flow.
+//
+// Android delivery while the app is killed requires an explicit high-priority
+// send targeting the notification channel the app creates at startup
+// (`messages` — see MainActivity.kt). Without `channelId`, FCM falls back to
+// the implicit "Miscellaneous" channel, which OEM ROMs routinely suppress.
 
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import type { App as FirebaseApp } from "firebase-admin/app";
-import { getMessaging } from "firebase-admin/messaging";
+import { getMessaging, type MulticastMessage } from "firebase-admin/messaging";
 import { usersStore } from "../db/users.store.js";
 import { getServiceAccountJson } from "../utils/serviceAccount.js";
+
+/** Shared Android/iOS config: killed-app delivery needs high priority + a
+ * channel id matching the NotificationChannel created by the app. */
+function platformConfig(): Pick<MulticastMessage, "android" | "apns"> {
+  return {
+    android: {
+      priority: "high",
+      notification: { channelId: "messages", sound: "default" },
+    },
+    apns: { payload: { aps: { sound: "default" } } },
+  };
+}
 
 let _app: FirebaseApp | null = null;
 let _warned = false;
@@ -90,6 +107,7 @@ export async function sendNewMessagePush(input: NewMessagePushInput, recipientCl
           type: "new-message",
           mention: String(mentionFlag),
         },
+        ...platformConfig(),
         tokens,
       });
       if (response.failureCount > 0) {
@@ -135,6 +153,7 @@ export async function sendFriendRequestPush(
         type: "friend-request",
         requestId: input.requestId,
       },
+      ...platformConfig(),
       tokens,
     });
     if (response.failureCount > 0) {
