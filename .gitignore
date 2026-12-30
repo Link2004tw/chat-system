@@ -10,3 +10,6 @@ node_modules/
 # logs
 *.log
 firestore-debug.log
+
+# REST-client scratch files (may contain tokens)
+*.http
