@@ -13,7 +13,7 @@ identity, Cloudinary for media, FCM for push.
 |---|---|
 | **REST** (`/api`) | chats & rooms (list, search, create, join, settings, roles), DMs, friends & friend requests, invites & invite links, join requests, messages (REST fallback), users (profile, blocking, push tokens), media upload |
 | **WebSockets** | `/ws/chat` — per-room live messages, edits, deletes, typing, presence, and the media upload protocol (`file-start` → chunks → `file-complete`). `/ws/chat-list` — live chat-list updates (`new-message`, `unread-update`), `mark-read` |
-| **Auth** | Clerk JWTs — `Authorization: Bearer` for REST, `?token=` for WebSockets |
+| **Auth** | Clerk JWTs — `Authorization: Bearer` for REST; WebSockets authenticate with the JWT in the `Sec-WebSocket-Protocol` header (`chat, <jwt>`), never a URL query param |
 | **Data** | CouchDB — 7 databases (`chat_users`, `chat_usernames`, `chat_chats`, `chat_members`, `chat_messages`, `chat_friendrequests`, `chat_chatrequests`) and Mango indexes, created idempotently at boot. Optional Redis read-through cache (disabled when `REDIS_URL` is unset) |
 | **Media** | Uploaded over the WebSocket (10 MB cap), content-sniffed server-side with `file-type`, stored on Cloudinary |
 | **Push** | FCM via `firebase-admin`; enabled when the `FIREBASE_*` vars are set, otherwise it no-ops safely |
@@ -54,8 +54,10 @@ See [.env.example](.env.example) for the complete annotated template.
 |---|---|---|
 | `PORT` | no (default `3001`) | HTTP port |
 | `COUCHDB_URL` | **yes** | CouchDB server URL (root, no database path) |
-| `CLERK_SECRET_KEY` / `CLERK_PUBLISHABLE_KEY` | **yes** | Clerk instance credentials |
-| `CLERK_JWT_PEM_PUBLIC_KEY` | **yes** | Clerk JWT verification key |
+| `CLERK_SECRET_KEY` / `CLERK_PUBLISHABLE_KEY` | **yes** | Clerk instance credentials (the Frontend API URL is derived from the publishable key) |
+| `CLERK_JWT_KEY` | no | PEM public key for offline JWT verification; without it Clerk's remote JWKS is used |
+| `CLERK_FRONTEND_API` | no | Override the Clerk Frontend API URL used by the relay (default: derived from the publishable key) |
+| `INVITE_LINK_BASE` | no | Base URL for invite links (`https://<host>/join/<code>`); unset → `chatapp://join/<code>` |
 | `CLOUDINARY_CLOUD_NAME` / `_API_KEY` / `_API_SECRET` | **yes** (for media) | Media storage |
 | `MESSAGE_ENCRYPTION_KEY` | **yes** | Message encryption key (must match the web client's) |
 | `REDIS_URL` | no | Read-through cache; omit to disable |

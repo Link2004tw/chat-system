@@ -23,8 +23,23 @@ import { verifyToken } from "@clerk/fastify";
 // `fetch` (undici) prefers IPv6, and this host has no working IPv6 route, so
 // `fetch` times out against Clerk even though IPv4 works. The built-in
 // http(s) modules use Happy Eyeballs and fall back to IPv4.
-const CLERK_FRONTEND_API =
-  process.env.CLERK_FRONTEND_API ?? "https://harmless-bunny-39.clerk.accounts.dev";
+/** Clerk Frontend API base URL: `CLERK_FRONTEND_API` if set, else derived
+ *  from the publishable key (`pk_(test|live)_<base64(domain$)>`). */
+function resolveClerkFrontendApi(): string {
+  const explicit = process.env.CLERK_FRONTEND_API?.trim();
+  if (explicit) return explicit.replace(/\/+$/, "");
+  const encoded = (process.env.CLERK_PUBLISHABLE_KEY ?? "").split("_")[2];
+  if (encoded) {
+    const decoded = Buffer.from(encoded, "base64").toString("utf8");
+    const domain = decoded.split("$")[0];
+    if (domain) return `https://${domain}`;
+  }
+  throw new Error(
+    "Set CLERK_FRONTEND_API (or CLERK_PUBLISHABLE_KEY) so the Clerk relay knows the Frontend API URL",
+  );
+}
+
+const CLERK_FRONTEND_API = resolveClerkFrontendApi();
 
 const RELAY_PREFIX = "/api/clerk/v1/";
 
