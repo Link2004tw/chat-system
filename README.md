@@ -1,5 +1,7 @@
 # chat-system
 
+**Live interactive demo:** [link2004tw.github.io/projects/chat-platform/](https://link2004tw.github.io/projects/chat-platform/) — screen tour, encrypted code-word dictionary and code-word message demos for the platform.
+
 Backend for **LinkChat** — a chat platform whose Flutter client is
 [linkchat](https://github.com/Link2004tw/linkchat).
 
